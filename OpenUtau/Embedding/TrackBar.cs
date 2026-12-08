@@ -201,14 +201,21 @@ namespace OpenUtau.App.Embedding {
                 flyout.Content = new DockPanel { Children = { footer, content } };
                 flyout.FlyoutPresenterClasses.Add("singerFlyout");
                 singers.CloseRequested += flyout.Hide;
-                flyout.Opened += (_, _) => { SingerMenuOpen = true; DocManager.Inst.AddSubscriber(singers); };
+                // Opening puts the keyboard on the footer's first button, and the flyout moves it to its search box
+                // only on a later dispatcher turn, which can come well after under load. A host that pressed Return
+                // before then would press that button, so the menu reports itself open only while its search box
+                // has the keyboard.
+                var search = content.FindControl<TextBox>("SearchBox");
+                void Report() => SingerMenuOpen = flyout.IsOpen && (search == null || search.IsFocused);
+                if (search != null) {
+                    search.GotFocus += (_, _) => Report();
+                    search.LostFocus += (_, _) => Report();
+                }
+                flyout.Opened += (_, _) => { DocManager.Inst.AddSubscriber(singers); Report(); };
                 flyout.Closed += (_, _) => { SingerMenuOpen = false; DocManager.Inst.RemoveSubscriber(singers); };
                 content.FitToScreen(anchor);
                 flyout.ShowAt(anchor);
-                // Opening puts the keyboard on the footer's first button, and the flyout moves it to its search box
-                // only on a later dispatcher turn. A host that presses Return once the menu reports open would
-                // click that button.
-                content.FindControl<TextBox>("SearchBox")?.Focus();
+                search?.Focus();
             } catch (Exception e) {
                 DocManager.Inst.ExecuteCmd(new ErrorMessageNotification(e));
             }

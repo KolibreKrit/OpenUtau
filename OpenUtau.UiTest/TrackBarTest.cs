@@ -167,6 +167,32 @@ namespace OpenUtau.UiTest {
         }
 
         [Fact]
+        public void ATracksSingerMenuReportsOpenOnlyWhileItsSearchBoxHasTheKeyboard() {
+            var project = Project();
+            var soprano = new Singer("Soprano");
+            WithBar(project, (bar, _) => WithInstalled(soprano, () => {
+                Assert.True(bar.ShowSingerMenu(1));
+                HeadlessUi.Flush();
+                var window = TopLevel.GetTopLevel(bar)!;
+                var search = window.GetVisualDescendants().OfType<TextBox>().Single(box => box.Name == "SearchBox");
+                var footer = window.GetVisualDescendants().OfType<Expander>().Single()
+                    .GetVisualDescendants().OfType<InputElement>().First(element => element.Focusable);
+                // Where opening leaves the keyboard until a later dispatcher turn, which can come late under load.
+                Assert.True(footer.Focus());
+                Assert.False(TrackBar.SingerMenuOpen);
+                Assert.True(search.Focus());
+                Assert.True(TrackBar.SingerMenuOpen);
+                search.Text = "Soprano";
+                HeadlessUi.Flush();
+                var focused = (InputElement)window.FocusManager!.GetFocusedElement()!;
+                focused.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+                HeadlessUi.Flush();
+                Assert.False(TrackBar.SingerMenuOpen);
+                Assert.Same(soprano, project.tracks[1].Singer);
+            }));
+        }
+
+        [Fact]
         public void AddSingerCreatesAnEmptyPartAndUndoRemovesTheWholeSinger() {
             var project = Project();
             var soprano = new Singer("Soprano");
