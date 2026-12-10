@@ -277,14 +277,15 @@ namespace OpenUtau.Core {
                 Log.Error(e, "Save backup failed.");
             }
         }
-
-        public void AutoSave() {
+        
+        /// <returns>Returns translatable key for progress bar, or empty string.</returns>
+        public string AutoSave() {
             if (Project == null) {
-                return;
+                return string.Empty;
             }
             if (undoQueue.LastOrDefault() == autosavedPoint) {
                 Log.Information("Autosave skipped.");
-                return;
+                return string.Empty;
             }
             try {
                 bool untitled = string.IsNullOrEmpty(Project.FilePath);
@@ -298,6 +299,11 @@ namespace OpenUtau.Core {
                     ? "Untitled"
                     : Path.GetFileNameWithoutExtension(Project.FilePath);
 
+                if (filename.EndsWith("-autosave")) {
+                    Log.Information("Editing autosave file, not autosaving.");
+                    return "errors.failed.autosave.isautosavefile";
+                }
+
                 string backup = Path.Join(dir, filename + "-autosave.ustx");
                 Log.Information($"Autosave {backup}.");
                 Format.Ustx.AutoSave(backup, Project);
@@ -305,7 +311,9 @@ namespace OpenUtau.Core {
                 autosavedPoint = undoQueue.LastOrDefault();
             } catch (Exception e) {
                 Log.Error(e, "Autosave failed.");
+                return string.Empty;
             }
+            return string.Empty;
         }
 
         // Every validate path: rebuild derived data, release unused singers,
