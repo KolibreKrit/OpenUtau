@@ -178,6 +178,7 @@ namespace OpenUtau.App {
                     Current.Resources[name] = color;
                 }
                 Current.RequestedThemeVariant = host.Dark ? ThemeVariant.Dark : ThemeVariant.Light;
+                Current.Resources["ThemeTransparencyLevelHint"] = CustomTheme.ParseTransparency("Transparent");
                 ThemeManager.LoadTheme();
                 return;
             }
@@ -215,11 +216,17 @@ namespace OpenUtau.App {
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Window, object> scaledWindows = new();
 
         public static void InitializeUiScale() {
+            // An embedded piano roll sits in an EmbeddableControlRoot, which the window scale template does not
+            // scale, so leave popups and dialogs at 1.0 rather than following standalone OpenUtau's UI scale.
+            if (Embedded) {
+                SetUiScale(1.0);
+                return;
+            }
             SetUiScale(Core.Util.Preferences.Default.UiScale);
 
             Window.WindowOpenedEvent.AddClassHandler<Window>((window, args) => {
                 // MainWindow et PianoRollDetachedWindow gèrent déjà leurs propres dimensions sauvegardées
-                if (window is Views.MainWindow || window is Views.PianoRollDetachedWindow) {
+                if (Embedded || window is Views.MainWindow || window is Views.PianoRollDetachedWindow) {
                     return;
                 }
                 if (scaledWindows.TryGetValue(window, out _)) {

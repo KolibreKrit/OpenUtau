@@ -407,7 +407,9 @@ namespace OpenUtau.App.Controls {
                     }
                 }
 
-                RenderOutsideOpenPart(viewModel, context);
+                if (HostedFrame == null) {
+                    RenderOutsideOpenPart(viewModel, context);
+                }
                 RenderOtherPartsOnTrack(viewModel, context, leftTick, rightTick);
                 foreach (var note in Part.notes) {
                     if (note.LeftBound >= rightTick || note.RightBound <= leftTick) {

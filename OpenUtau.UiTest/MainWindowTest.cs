@@ -72,6 +72,8 @@ namespace OpenUtau.UiTest {
             DocManager.Inst.RemoveSubscriber(window);
             if (window.DataContext is MainWindowViewModel viewModel) {
                 DocManager.Inst.RemoveSubscriber(viewModel);
+                DocManager.Inst.RemoveSubscriber(viewModel.TracksViewModel);
+                DocManager.Inst.RemoveSubscriber(viewModel.PlaybackViewModel);
             }
         }
 

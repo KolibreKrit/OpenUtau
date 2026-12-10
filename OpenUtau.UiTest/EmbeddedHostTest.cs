@@ -139,8 +139,22 @@ namespace OpenUtau.UiTest {
                 // Phonemes arriving after the project is replaced would belong to no project.
                 WaitForPhonemes(project);
             } finally {
+                foreach (var visual in pianoRoll.GetVisualDescendants()) {
+                    if (visual is ICmdSubscriber subscriber) {
+                        DocManager.Inst.RemoveSubscriber(subscriber);
+                    }
+                    if (visual is Control control && control.DataContext is ICmdSubscriber dcSubscriber) {
+                        DocManager.Inst.RemoveSubscriber(dcSubscriber);
+                    }
+                }
                 window.Close();
                 DocManager.Inst.RemoveSubscriber(pianoRoll);
+                DocManager.Inst.RemoveSubscriber(vm);
+                DocManager.Inst.RemoveSubscriber(vm.NotesViewModel);
+                DocManager.Inst.RemoveSubscriber(vm.CurveViewModel);
+                if (vm.PlaybackViewModel != null) {
+                    DocManager.Inst.RemoveSubscriber(vm.PlaybackViewModel);
+                }
                 DocManager.Inst.ExecuteCmd(new LoadProjectNotification(Core.Format.Ustx.Create()));
                 HeadlessUi.Flush();
             }
@@ -326,13 +340,31 @@ namespace OpenUtau.UiTest {
         }
 
         [Fact]
+        public void EmbeddedUiScaleIgnoresStandalonePreference() => HeadlessUi.Run(() => {
+            var previousScale = Core.Util.Preferences.Default.UiScale;
+            var previousEmbedded = App.App.Embedded;
+            try {
+                Core.Util.Preferences.Default.UiScale = 1.5;
+                App.App.Embedded = true;
+                App.App.InitializeUiScale();
+                Assert.Equal(1.0, (double)Application.Current!.Resources["UiScale"]!);
+            } finally {
+                App.App.Embedded = previousEmbedded;
+                Core.Util.Preferences.Default.UiScale = previousScale;
+                App.App.SetUiScale(previousScale);
+            }
+        });
+
+        [Fact]
         public void HostThemeColoursTheRollAndKeepsThePreferredTheme() {
             var project = Project(out var first, out _);
             WithPianoRoll(project, first, roll => WithPreferredTheme("Light", () => {
+                Application.Current!.Resources["ThemeTransparencyLevelHint"] = OpenUtau.Colors.CustomTheme.ParseTransparency("Blur");
                 EmbeddedHost.UseTheme(DarkHostTheme);
                 HeadlessUi.Flush();
                 Assert.Equal(Avalonia.Styling.ThemeVariant.Dark, Application.Current!.RequestedThemeVariant);
                 Assert.Equal(true, Application.Current.FindResource("IsDarkMode"));
+                Assert.Equal(OpenUtau.Colors.CustomTheme.ParseTransparency("Transparent"), Application.Current.FindResource("ThemeTransparencyLevelHint"));
                 Assert.Equal(Color.Parse("#1C1C1C"), Drawn("SystemControlBackgroundAltHighBrush"));
                 Assert.Equal(Color.Parse("#5A7A2B"), Drawn("AccentBrush1"));
                 Assert.Equal(Color.Parse("#B7DB78"), Drawn("SelectedTrackAccentBrush"));
@@ -996,31 +1028,49 @@ namespace OpenUtau.UiTest {
         }
 
         [Fact]
-        public void PianoRollCantScrollAPartShorterThanTheView() {
-            // Why the duet's piano roll stayed put as it played: each part fits the view, so there is nowhere to scroll.
-            var project = Project(out var part, out _);
+        public void PianoRollCantScrollATrackShorterThanTheView() {
+            // A track whose entire span fits in the view has nowhere to scroll.
+            var project = Core.Format.Ustx.Create();
+            var part = AddPart(project, 0, 0, 4);
             WithPianoRoll(project, part, pianoRoll => {
                 var notesVm = pianoRoll.ViewModel.NotesViewModel;
-                Assert.Equal(0, notesVm.HScrollBarMax);
+                Assert.Equal(0, notesVm.HScrollBarMax, 6);
                 for (int tick = 0; tick < part.End; tick += 240) {
                     Seek(tick);
-                    Assert.Equal(0, notesVm.TickOffset);
+                    Assert.Equal(0, notesVm.TickOffset, 6);
                 }
             });
         }
 
         [Fact]
-        public void PlayheadOpensTheTracksNextPart() {
+        public void PlayheadScrollsOverTheTracksNextPartWithoutSwitchingIt() {
+            // With whole-track piano roll (#2585), playback past the open part keeps it open and scrolls over later parts.
             var project = Project(out var first, out var second);
             WithPianoRoll(project, first, pianoRoll => {
                 var notesVm = pianoRoll.ViewModel.NotesViewModel;
+                Assert.True(notesVm.HScrollBarMax > 0);
                 Seek(first.position + 960);
                 Assert.Same(first, notesVm.Part);
-                // In the gap the part stays open, and the next opens once the play head reaches it.
                 Seek(first.End + 960);
                 Assert.Same(first, notesVm.Part);
-                Seek(second.position + 960);
-                Assert.Same(second, notesVm.Part);
+                Seek(second.position + 40 * 480);
+                Assert.Same(first, notesVm.Part);
+                Assert.True(notesVm.TickOffset > 0);
+            });
+        }
+
+        [Fact]
+        public void ShowTrackAtClampsSafelyWhenShortPartStartsAfterTickZero() {
+            // When the whole track fits in the viewport and the part starts after 0, HScrollBarMax is negative.
+            var project = Core.Format.Ustx.Create();
+            var part = AddPart(project, 0, 1920, 4);
+            WithPianoRoll(project, part, pianoRoll => {
+                var notesVm = pianoRoll.ViewModel.NotesViewModel;
+                Assert.True(notesVm.HScrollBarMax < 0);
+                Assert.True(EmbeddedHost.ShowPartIn(pianoRoll, 0, part.position + 480));
+                HeadlessUi.Flush();
+                Assert.Same(part, notesVm.Part);
+                Assert.InRange(notesVm.TickOffset, notesVm.HScrollBarMin, notesVm.HScrollBarMax);
             });
         }
 

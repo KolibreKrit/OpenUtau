@@ -115,6 +115,13 @@ namespace OpenUtau.UiTest {
                 HeadlessUi.Flush();
                 HeadlessUi.SaveScreenshot(window, $"{nameof(PianoRollTrackTest)}-{name}");
                 window.Close();
+                document.RemoveSubscriber(pianoRoll);
+                document.RemoveSubscriber(model);
+                document.RemoveSubscriber(model.NotesViewModel);
+                document.RemoveSubscriber(model.CurveViewModel);
+                if (model.PlaybackViewModel != null) {
+                    document.RemoveSubscriber(model.PlaybackViewModel);
+                }
                 // Leave no unsaved edits behind for later tests, which share DocManager.
                 document.ExecuteCmd(new LoadProjectNotification(Core.Format.Ustx.Create()));
                 Core.Util.Preferences.Default.PreRender = preRender;
@@ -376,8 +383,16 @@ namespace OpenUtau.UiTest {
                 Assert.True(frame < background - 30, $"No frame past the part ({frame} on {background})");
                 HeadlessUi.SaveScreenshot(mainWindow, $"{nameof(PianoRollTrackTest)}-PartsPanel");
             } finally {
+                var pianoRoll = (PianoRoll)pianoRollWindow.Content!;
                 pianoRollWindow.Close();
-                mainWindow.Close();
+                document.RemoveSubscriber(pianoRoll);
+                document.RemoveSubscriber(model);
+                document.RemoveSubscriber(model.NotesViewModel);
+                document.RemoveSubscriber(model.CurveViewModel);
+                if (model.PlaybackViewModel != null) {
+                    document.RemoveSubscriber(model.PlaybackViewModel);
+                }
+                MainWindowTest.Close(mainWindow);
                 document.ExecuteCmd(new LoadProjectNotification(Core.Format.Ustx.Create()));
                 Core.Util.Preferences.Default.PreRender = preRender;
             }

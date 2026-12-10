@@ -1155,7 +1155,8 @@ namespace OpenUtau.App.Embedding {
             // tick is out of view, since playback would otherwise page the view across to it.
             if (frameView) WhenSized(notesVm, part, () => {
                 if (centre || at < notesVm.TickOffset || at >= notesVm.TickOffset + notesVm.ViewportTicks) {
-                    notesVm.TickOffset = Math.Clamp(at - notesVm.ViewportTicks / 2, 0, notesVm.HScrollBarMax);
+                    double tickOffset = Math.Clamp(at - notesVm.ViewportTicks / 2, 0, Math.Max(0, part.Duration - notesVm.ViewportTicks));
+                    notesVm.TickOffset = notesVm.ClampTickOffset(tickOffset);
                 }
             });
             return true;
@@ -1181,7 +1182,7 @@ namespace OpenUtau.App.Embedding {
             WhenSized(notesVm, part, () => {
                 var (tickOffset, trackOffset) = EmbeddedNotes.Placement(notes,
                     notesVm.ViewportTicks, notesVm.ViewportTracks, notesVm.HScrollBarMax, notesVm.VScrollBarMax);
-                notesVm.TickOffset = tickOffset;
+                notesVm.TickOffset = notesVm.ClampTickOffset(tickOffset);
                 notesVm.TrackOffset = trackOffset;
             });
             return true;
