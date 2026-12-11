@@ -57,7 +57,8 @@ namespace OpenUtau.App.Embedding {
         internal static bool Usable => ready && !Opening;
         // The file the last open couldn't read, until the next open or close.
         public static string? Unopened { get; private set; }
-        static string? pendingProject;
+        // The open that waits for OpenUtau to be ready: the project's file, and the copy to read in its place.
+        static (string file, string? copy)? pendingProject;
         // The last call to show a track or notes before OpenUtau was usable, run once it is.
         static Action? pendingView;
         // A scroll waiting for the piano roll to have a size, replaced by the next.
@@ -94,7 +95,7 @@ namespace OpenUtau.App.Embedding {
         static TellChanges? tellChanges;
         // One bit for each change waiting to be told, so changes in quick succession are told once.
         static int untold;
-        const int phonemesChanged = 0;
+        const int phonemesChanged = 0, projectEdited = 1;
 
         /// <summary>OpenUtau renders the project ahead of playback when it loads and after each edit. A part
         /// whose phonemes arrive after that render has started is left out of it, and OpenUtau's own playback
@@ -134,6 +135,9 @@ namespace OpenUtau.App.Embedding {
                     || cmd is TrackCommand || cmd is PartCommand
                     || cmd is NoteCommand && cmd is not VibratoCommand) {
                     Tell(phonemesChanged);
+                }
+                if (cmd is not UNotification) {
+                    Tell(projectEdited);
                 }
             }
         }
@@ -265,8 +269,8 @@ namespace OpenUtau.App.Embedding {
                 if (shown) {
                     pianoRoll.Focus();
                 }
-                if (pendingProject != null) {
-                    Open(pendingProject);
+                if (pendingProject is var (file, copy)) {
+                    Open(file, copy);
                 }
                 if (!Opening) {
                     RunPendingView();
@@ -367,14 +371,66 @@ namespace OpenUtau.App.Embedding {
         /// before OpenUtau is ready, and the project has no changes to save or phonemes to read. If the file can't be
         /// read, an empty project opens and the snapshots name the file as <c>unopened</c>.</summary>
         [UnmanagedCallersOnly]
-        public static int OpenProject(IntPtr path) => Guard("open project", () => {
-            var file = Utf8(path) ?? throw new ArgumentNullException(nameof(path));
+        public static int OpenProject(IntPtr path) => Guard("open project", () =>
+            OpenWhenReady(Utf8(path) ?? throw new ArgumentNullException(nameof(path)), null));
+
+        /// <summary>Opens the USTX <see cref="WriteProjectCopy"/> wrote at <paramref name="copy"/> as the project at
+        /// <paramref name="path"/>, as <see cref="OpenProject"/> opens that, with the copy's changes unsaved. The
+        /// project's file stays as it is until a save writes them there. If the copy can't be read, an empty project
+        /// opens and the snapshots name the copy as <c>unopened</c>.</summary>
+        [UnmanagedCallersOnly]
+        public static int OpenProjectCopy(IntPtr copy, IntPtr path) => Guard("open project copy", () =>
+            OpenWhenReady(Utf8(path) ?? throw new ArgumentNullException(nameof(path)),
+                Utf8(copy) ?? throw new ArgumentNullException(nameof(copy))));
+
+        static void OpenWhenReady(string file, string? copy) {
             if (ready) {
-                Open(file);
+                Open(file, copy);
             } else {
-                pendingProject = file;
+                pendingProject = (file, copy);
             }
+        }
+
+        /// <summary>Writes the open project, with its unsaved changes, to <paramref name="destination"/> for
+        /// <see cref="OpenProjectCopy"/>, without saving it: the project keeps its file, and its changes stay unsaved.
+        /// The copy appears whole or not at all, replacing any file there.</summary>
+        [UnmanagedCallersOnly]
+        public static int WriteProjectCopy(IntPtr destination) => Guard("write project copy", () => {
+            if (!Usable) {
+                throw new InvalidOperationException("No project is open to copy");
+            }
+            WriteCopy(Utf8(destination) ?? throw new ArgumentNullException(nameof(destination)));
         });
+
+        /// <summary>The managed part of <see cref="WriteProjectCopy"/>. Wave parts are written relative to the
+        /// project's own file, which <see cref="OpenProjectCopy"/> reads them from.</summary>
+        public static void WriteCopy(string destination) {
+            var project = DocManager.Inst.Project;
+            var version = project.ustxVersion;
+            // The project in memory has the current format, whatever version it was read from.
+            project.ustxVersion = Core.Format.Ustx.kUstxVersion;
+            project.BeforeSave();
+            try {
+                WriteWhole(destination, Yaml.DefaultSerializer.Serialize(project), ".copying", replace: true);
+            } finally {
+                project.ustxVersion = version;
+                project.AfterSave();
+            }
+            Log.Information($"Embedded OpenUtau wrote a copy of its project to {destination}");
+        }
+
+        /// <summary>Writes <paramref name="text"/> to <paramref name="destination"/> through a file beside it named
+        /// with <paramref name="suffix"/>, so the file appears whole or not at all. Unless
+        /// <paramref name="replace"/>, it refuses a destination that exists.</summary>
+        static void WriteWhole(string destination, string text, string suffix, bool replace) {
+            var partial = destination + suffix;
+            try {
+                File.WriteAllText(partial, text, Encoding.UTF8);
+                File.Move(partial, destination, overwrite: replace);
+            } finally {
+                File.Delete(partial);
+            }
+        }
 
         /// <summary>Puts an empty project in place of the current one, discarding unsaved changes, so
         /// nothing of the last project shows or plays.</summary>
@@ -451,13 +507,10 @@ namespace OpenUtau.App.Embedding {
             project.FilePath = destination;
             project.ustxVersion = Core.Format.Ustx.kUstxVersion;
             project.BeforeSave();
-            var partial = destination + ".creating";
             try {
-                File.WriteAllText(partial, Yaml.DefaultSerializer.Serialize(project), Encoding.UTF8);
-                File.Move(partial, destination);
+                WriteWhole(destination, Yaml.DefaultSerializer.Serialize(project), ".creating", replace: false);
             } finally {
                 project.AfterSave();
-                File.Delete(partial);
             }
         }
 
@@ -480,13 +533,10 @@ namespace OpenUtau.App.Embedding {
             project.ustxVersion = Core.Format.Ustx.kUstxVersion;
             project.FilePath = destination;
             project.BeforeSave();
-            var partial = destination + ".importing";
             try {
-                File.WriteAllText(partial, Yaml.DefaultSerializer.Serialize(project), Encoding.UTF8);
-                File.Move(partial, destination);
+                WriteWhole(destination, Yaml.DefaultSerializer.Serialize(project), ".importing", replace: false);
             } finally {
                 project.AfterSave();
-                File.Delete(partial);
             }
             Log.Information($"Embedded OpenUtau imported {source} as {destination}");
             return ImportSingers.ReportOf(project);
@@ -681,13 +731,7 @@ namespace OpenUtau.App.Embedding {
             alone.voiceParts.ForEach(p => p.trackNo = 0);
             alone.waveParts = new List<UWavePart>();
             alone.ustxVersion = Core.Format.Ustx.kUstxVersion;
-            var partial = destination + ".removing";
-            try {
-                File.WriteAllText(partial, Yaml.DefaultSerializer.Serialize(alone), Encoding.UTF8);
-                File.Move(partial, destination, overwrite: true);
-            } finally {
-                File.Delete(partial);
-            }
+            WriteWhole(destination, Yaml.DefaultSerializer.Serialize(alone), ".removing", replace: true);
             DocManager.Inst.StartUndoGroup("command.track.delete");
             try {
                 DocManager.Inst.ExecuteCmd(new RemoveTrackCommand(project, track));
@@ -860,9 +904,10 @@ namespace OpenUtau.App.Embedding {
 
         /// <summary>Takes the function OpenUtau tells of changes to, or null to stop. It is called on the main thread
         /// with 0 when what <see cref="ReadPhonemes"/> reports may have changed: when phonemes arrive, a project
-        /// opens, or tracks, parts or notes change. It runs from the main thread's run loop, never within a call into
-        /// OpenUtau, and a burst of changes is told once. Other numbers will tell of other changes, so ignore those
-        /// you don't know.</summary>
+        /// opens, or tracks, parts or notes change. It is called with 1 after an edit to the project, including Undo
+        /// and Redo, so the application can tell each edit from the last, which <see cref="HasChanges"/> can't. It
+        /// runs from the main thread's run loop, never within a call into OpenUtau, and a burst of changes is told
+        /// once. Other numbers will tell of other changes, so ignore those you don't know.</summary>
         [UnmanagedCallersOnly]
         public static int SetListener(IntPtr function) => Guard("set listener", () => {
             var native = function == IntPtr.Zero ? null : Marshal.GetDelegateForFunctionPointer<ListenerFunction>(function);
@@ -1056,34 +1101,38 @@ namespace OpenUtau.App.Embedding {
             transport?.Invoke(seek, DocManager.Inst.Project.timeAxis.TickPosToMsPos(tick));
         }
 
-        /// <summary>The managed side of <see cref="OpenProject"/> once OpenUtau is ready. A USTX opens once read on
-        /// another thread, and any other format opens before this returns.</summary>
-        public static void Open(string file) {
+        /// <summary>The managed side of <see cref="OpenProject"/> once OpenUtau is ready, and of
+        /// <see cref="OpenProjectCopy"/> given a <paramref name="copy"/>. A USTX opens once read on another thread, and
+        /// any other format opens before this returns.</summary>
+        public static void Open(string file, string? copy = null) {
             pendingProject = null;
             Unopened = null;
             var request = new object();
             opening = request;
+            var source = copy ?? file;
             bool ustx;
             try {
-                ustx = Core.Format.Formats.DetectProjectFormat(file) == Core.Format.ProjectFormats.Ustx;
+                // WriteProjectCopy writes only USTX.
+                ustx = copy != null || Core.Format.Formats.DetectProjectFormat(file) == Core.Format.ProjectFormats.Ustx;
             } catch (Exception) {
                 // ReadProject then fails the same way, so the file is named unopened.
                 ustx = false;
             }
             if (ustx) {
                 // A long project takes a second or more to read, which would stop the application's window.
-                Task.Run(() => Core.Format.Ustx.Read(file)).ContinueWith(read => Dispatcher.UIThread.Post(() =>
-                    Finish(request, file, () => Core.Format.Ustx.Install(read.Result, file))));
+                Task.Run(() => Core.Format.Ustx.Read(source)).ContinueWith(read => Dispatcher.UIThread.Post(() =>
+                    Finish(request, source, copy != null, () => Core.Format.Ustx.Install(read.Result, file))));
             } else {
-                Finish(request, file, () => Core.Format.Formats.ReadProject(new[] { file })
-                    ?? throw new InvalidDataException($"No project in \"{file}\""));
+                Finish(request, source, copy != null, () => Core.Format.Formats.ReadProject(new[] { source })
+                    ?? throw new InvalidDataException($"No project in \"{source}\""));
             }
         }
 
-        /// <summary>Opens the project <paramref name="read"/> gives, or an empty one named unopened if it throws,
-        /// unless a later open or a close replaced <paramref name="request"/>. Then runs the call to show a track or
-        /// notes that waited for it.</summary>
-        static void Finish(object request, string file, Func<UProject> read) {
+        /// <summary>Opens the project <paramref name="read"/> gives, read from <paramref name="source"/>, or an empty
+        /// one naming that unopened if it throws, unless a later open or a close replaced <paramref name="request"/>.
+        /// A project read from a copy opens with changes unsaved. Then runs the call to show a track or notes that
+        /// waited for it.</summary>
+        static void Finish(object request, string source, bool copy, Func<UProject> read) {
             if (opening != request) {
                 return;
             }
@@ -1091,11 +1140,14 @@ namespace OpenUtau.App.Embedding {
             try {
                 DocManager.Inst.ExecuteCmd(new LoadProjectNotification(read()));
                 DocManager.Inst.ExecuteCmd(new VoiceColorRemappingNotification(-1, true));
-                Log.Information($"Embedded OpenUtau opened {file}");
+                // OpenUtau's own flag for a project opened from a backup, which stays unsaved until it is saved.
+                DocManager.Inst.Recovered = copy;
+                Log.Information($"Embedded OpenUtau opened {source}");
             } catch (Exception e) {
-                Log.Error(e, $"Embedded OpenUtau couldn't open {file}");
-                Unopened = file;
+                Log.Error(e, $"Embedded OpenUtau couldn't open {source}");
+                Unopened = source;
                 DocManager.Inst.ExecuteCmd(new LoadProjectNotification(Core.Format.Ustx.Create()));
+                DocManager.Inst.Recovered = false;
             }
             RunPendingView();
         }
