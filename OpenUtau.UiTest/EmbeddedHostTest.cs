@@ -1228,8 +1228,7 @@ namespace OpenUtau.UiTest {
                     Assert.Empty(told);
 
                     WaitForPhonemes(project);
-                    Assert.NotEmpty(told);
-                    Assert.All(told, change => Assert.Equal(0, change));
+                    Assert.Contains(0, told);
                     using (var json = JsonDocument.Parse(EmbeddedNotes.PhonemesJson(project))) {
                         Assert.False(json.RootElement.GetProperty("pending").GetBoolean());
                         var notes = json.RootElement.GetProperty("tracks")[0].GetProperty("notes");
@@ -1458,9 +1457,10 @@ namespace OpenUtau.UiTest {
 
                     // The burst is told once. Phonemes for it may arrive before or after, and are told again
                     // unless they arrive while a telling is waiting.
-                    var told = Enumerable.Range(0, log.Count).Where(i => log[i].StartsWith("told")).ToList();
+                    var told = Enumerable.Range(0, log.Count).Where(i => log[i] == "told 0").ToList();
                     Assert.NotEmpty(told);
-                    Assert.All(told, i => Assert.Equal("told 0", log[i]));
+                    // The edit is told once too, and phonemes arriving are no edit.
+                    Assert.Single(log, entry => entry == "told 1");
                     for (int k = 1; k < told.Count; ++k) {
                         Assert.Contains("phonemes", log.GetRange(told[k - 1] + 1, told[k] - told[k - 1] - 1));
                     }
@@ -1810,6 +1810,88 @@ namespace OpenUtau.UiTest {
             Assert.Equal(path, DocManager.Inst.Project.FilePath);
             Assert.Equal(3, DocManager.Inst.Project.parts.Count);
             Assert.Null(EmbeddedHost.Unopened);
+        });
+
+        [Fact]
+        public void ACopyKeepsUnsavedChangesAndOpensAsItsProjectWithThemUnsaved() => WithOpening((folder, opened) => {
+            var path = Saved(folder, "song.ustx");
+            OpenAndWait(path);
+            var saved = File.ReadAllText(path);
+            var project = DocManager.Inst.Project;
+            DocManager.Inst.StartUndoGroup("test");
+            DocManager.Inst.ExecuteCmd(new RenameTrackCommand(project, project.tracks[0], "Edited"));
+            DocManager.Inst.EndUndoGroup();
+            var copy = Path.Combine(folder, "recovery.ustx");
+
+            EmbeddedHost.WriteCopy(copy);
+            Assert.False(DocManager.Inst.ChangesSaved);
+            Assert.Equal(path, project.FilePath);
+            Assert.Equal(saved, File.ReadAllText(path));
+            Assert.Equal(new[] { "recovery.ustx", "song.ustx" }, Directory.GetFiles(folder).Select(Path.GetFileName).Order());
+
+            EmbeddedHost.Open(path, copy);
+            OpenAndWait();
+            Assert.Equal(new[] { path, path }, opened.files);
+            Assert.Equal(path, DocManager.Inst.Project.FilePath);
+            Assert.Equal("Edited", DocManager.Inst.Project.tracks[0].TrackName);
+            Assert.Equal(3, DocManager.Inst.Project.parts.Count);
+            Assert.False(DocManager.Inst.ChangesSaved);
+            Assert.Equal(saved, File.ReadAllText(path));
+
+            // The project opened as saved has no changes.
+            OpenAndWait(path);
+            Assert.NotEqual("Edited", DocManager.Inst.Project.tracks[0].TrackName);
+            Assert.True(DocManager.Inst.ChangesSaved);
+
+            EmbeddedHost.Open(path, copy);
+            OpenAndWait();
+            Assert.True(EmbeddedHost.Save());
+            Assert.True(DocManager.Inst.ChangesSaved);
+            OpenAndWait(path);
+            Assert.Equal("Edited", DocManager.Inst.Project.tracks[0].TrackName);
+        });
+
+        [Fact]
+        public void ACopyThatCantBeReadLeavesAnEmptyProjectNamingTheCopy() => WithOpening((folder, opened) => {
+            var path = Saved(folder, "song.ustx");
+            var copy = Path.Combine(folder, "missing.ustx");
+            HeadlessUi.Errors.Clear();
+
+            EmbeddedHost.Open(path, copy);
+            OpenAndWait();
+            Assert.Equal(copy, EmbeddedHost.Unopened);
+            Assert.Equal(new[] { "" }, opened.files);
+            Assert.True(DocManager.Inst.ChangesSaved);
+        });
+
+        [Fact]
+        public void EachEditUndoAndRedoIsToldButNotASave() => WithOpening((folder, opened) => {
+            OpenAndWait(Saved(folder, "song.ustx"));
+            var told = new List<int>();
+            EmbeddedHost.Listen(told.Add);
+            try {
+                var project = DocManager.Inst.Project;
+                DocManager.Inst.StartUndoGroup("test");
+                DocManager.Inst.ExecuteCmd(new RenameTrackCommand(project, project.tracks[0], "One"));
+                DocManager.Inst.ExecuteCmd(new RenameTrackCommand(project, project.tracks[0], "Two"));
+                DocManager.Inst.EndUndoGroup();
+                HeadlessUi.Flush();
+                Assert.Equal(1, told.Count(change => change == 1));
+                DocManager.Inst.Undo();
+                HeadlessUi.Flush();
+                Assert.Equal(2, told.Count(change => change == 1));
+                DocManager.Inst.Redo();
+                HeadlessUi.Flush();
+                Assert.Equal(3, told.Count(change => change == 1));
+
+                told.Clear();
+                Assert.True(EmbeddedHost.Save());
+                EmbeddedHost.WriteCopy(Path.Combine(folder, "copy.ustx"));
+                HeadlessUi.Flush();
+                Assert.DoesNotContain(1, told);
+            } finally {
+                EmbeddedHost.Listen(null);
+            }
         });
 
         [Fact]
