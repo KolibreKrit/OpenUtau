@@ -29,6 +29,7 @@ using OpenUtau.Core;
 using OpenUtau.Core.Render;
 using OpenUtau.Core.DawIntegration;
 using OpenUtau.Core.Ustx;
+using OpenUtau.Core.Util;
 using ReactiveUI;
 using ReactiveUI.Primitives;
 using Serilog;
@@ -411,25 +412,12 @@ namespace OpenUtau.App.Embedding {
             project.ustxVersion = Core.Format.Ustx.kUstxVersion;
             project.BeforeSave();
             try {
-                WriteWhole(destination, Yaml.DefaultSerializer.Serialize(project), ".copying", replace: true);
+                WholeFile.Write(destination, Yaml.DefaultSerializer.Serialize(project), ".copying", replace: true);
             } finally {
                 project.ustxVersion = version;
                 project.AfterSave();
             }
             Log.Information($"Embedded OpenUtau wrote a copy of its project to {destination}");
-        }
-
-        /// <summary>Writes <paramref name="text"/> to <paramref name="destination"/> through a file beside it named
-        /// with <paramref name="suffix"/>, so the file appears whole or not at all. Unless
-        /// <paramref name="replace"/>, it refuses a destination that exists.</summary>
-        static void WriteWhole(string destination, string text, string suffix, bool replace) {
-            var partial = destination + suffix;
-            try {
-                File.WriteAllText(partial, text, Encoding.UTF8);
-                File.Move(partial, destination, overwrite: replace);
-            } finally {
-                File.Delete(partial);
-            }
         }
 
         /// <summary>Puts an empty project in place of the current one, discarding unsaved changes, so
@@ -508,7 +496,7 @@ namespace OpenUtau.App.Embedding {
             project.ustxVersion = Core.Format.Ustx.kUstxVersion;
             project.BeforeSave();
             try {
-                WriteWhole(destination, Yaml.DefaultSerializer.Serialize(project), ".creating", replace: false);
+                WholeFile.Write(destination, Yaml.DefaultSerializer.Serialize(project), ".creating", replace: false);
             } finally {
                 project.AfterSave();
             }
@@ -534,7 +522,7 @@ namespace OpenUtau.App.Embedding {
             project.FilePath = destination;
             project.BeforeSave();
             try {
-                WriteWhole(destination, Yaml.DefaultSerializer.Serialize(project), ".importing", replace: false);
+                WholeFile.Write(destination, Yaml.DefaultSerializer.Serialize(project), ".importing", replace: false);
             } finally {
                 project.AfterSave();
             }
@@ -731,7 +719,7 @@ namespace OpenUtau.App.Embedding {
             alone.voiceParts.ForEach(p => p.trackNo = 0);
             alone.waveParts = new List<UWavePart>();
             alone.ustxVersion = Core.Format.Ustx.kUstxVersion;
-            WriteWhole(destination, Yaml.DefaultSerializer.Serialize(alone), ".removing", replace: true);
+            WholeFile.Write(destination, Yaml.DefaultSerializer.Serialize(alone), ".removing", replace: true);
             DocManager.Inst.StartUndoGroup("command.track.delete");
             try {
                 DocManager.Inst.ExecuteCmd(new RemoveTrackCommand(project, track));
