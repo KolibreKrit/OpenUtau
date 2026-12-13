@@ -117,7 +117,7 @@ namespace OpenUtau.Core.Format {
                 // Wave parts store paths relative to the file being written.
                 project.FilePath = filePath;
                 project.BeforeSave();
-                File.WriteAllText(filePath, Yaml.DefaultSerializer.Serialize(project), Encoding.UTF8);
+                WholeFile.Write(filePath, Yaml.DefaultSerializer.Serialize(project));
                 project.Saved = true;
                 project.AfterSave();
                 Preferences.Default.RecoveryPath = string.Empty;
@@ -137,7 +137,7 @@ namespace OpenUtau.Core.Format {
             try {
                 project.ustxVersion = kUstxVersion;
                 project.BeforeSave();
-                File.WriteAllText(filePath, Yaml.DefaultSerializer.Serialize(project), Encoding.UTF8);
+                WholeFile.Write(filePath, Yaml.DefaultSerializer.Serialize(project));
                 project.AfterSave();
                 Preferences.Default.RecoveryPath = filePath;
                 Preferences.Save();
