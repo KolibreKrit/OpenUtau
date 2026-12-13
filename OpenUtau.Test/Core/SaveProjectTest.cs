@@ -145,6 +145,61 @@ namespace OpenUtau.Core {
             Assert.True(DocManager.Inst.ChangesSaved);
         }
 
+        /// <summary>A crash or kill partway through a save can only stop it before or after the new project takes
+        /// the old one's place: the old project's bytes are never written over.</summary>
+        [Fact]
+        public void SaveLeavesTheLastSaveWholeUntilTheNewOneIsInPlace() {
+            Assert.SkipWhen(OperatingSystem.IsWindows(), "Windows can't rename over a file that is open.");
+            Project.name = "first";
+            Save(savedPath);
+            Project.name = "second";
+            MakeEdit();
+
+            using (var before = new FileStream(savedPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                Assert.True(Save(""));
+
+                using var reader = new StreamReader(before);
+                Assert.Equal("first", new Yaml().Deserialize<UProject>(reader.ReadToEnd()).name);
+            }
+            Assert.Equal("second", Format.Ustx.Read(savedPath).name);
+            Assert.Equal(new[] { savedPath }, Directory.GetFileSystemEntries(directory));
+        }
+
+        [Fact]
+        public void ReadOnlyProjectStopsTheSaveAndKeepsItsChanges() {
+            Project.name = "first";
+            Save(savedPath);
+            Project.name = "second";
+            MakeEdit();
+            File.SetAttributes(savedPath, FileAttributes.ReadOnly);
+            recorder.Commands.Clear();
+
+            Assert.False(Save(""));
+
+            Assert.Equal("first", Format.Ustx.Read(savedPath).name);
+            Assert.False(DocManager.Inst.ChangesSaved);
+            Assert.Contains(recorder.Commands, cmd => cmd is ErrorMessageNotification);
+            Assert.False(SaveWasPublished);
+
+            File.SetAttributes(savedPath, FileAttributes.Normal);
+            Assert.True(Save(""));
+            Assert.Equal("second", Format.Ustx.Read(savedPath).name);
+        }
+
+        [Fact]
+        public void SavingALinkedProjectKeepsTheLink() {
+            Assert.SkipWhen(OperatingSystem.IsWindows(), "Making a link on Windows needs Developer Mode.");
+            var target = Path.Combine(directory, "real.ustx");
+            File.WriteAllText(target, string.Empty);
+            File.CreateSymbolicLink(savedPath, target);
+            Project.name = "linked";
+
+            Assert.True(Save(savedPath));
+
+            Assert.Equal(target, new FileInfo(savedPath).LinkTarget);
+            Assert.Equal("linked", Format.Ustx.Read(target).name);
+        }
+
         [Fact]
         public void AutosaveAfterAFailedSaveAsGoesNextToTheProject() {
             Save(savedPath);
