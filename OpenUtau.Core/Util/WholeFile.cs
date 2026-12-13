@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace OpenUtau.Core.Util {
@@ -10,52 +11,69 @@ namespace OpenUtau.Core.Util {
         /// <summary>
         /// Writes <paramref name="text"/> to <paramref name="path"/> as UTF-8 with a byte order mark, as
         /// <see cref="File.WriteAllText(string, string?, Encoding)"/> with <see cref="Encoding.UTF8"/> does. The text
-        /// goes to a file beside it, named with <paramref name="suffix"/>, which is then renamed over it.
+        /// goes to a new file beside it, named with <paramref name="suffix"/> in place of anything left there, which
+        /// is then renamed over it. A folder where no file can be made refuses the write.
         /// <para>Unless <paramref name="replace"/>, a path that exists is refused. Otherwise a file there is replaced
-        /// as writing it in place would: a file that can't be written is refused, a symbolic link stays a link and its
-        /// target is written, and the file keeps its permissions. In a folder where no file can be made, a file that
-        /// can be written is written in place.</para>
+        /// as writing it in place would: a file that can't be written is refused, a symbolic link stays a link and
+        /// the file it opens is written, and on macOS and Linux the file keeps its permissions. Other metadata, such
+        /// as access control lists, comes from the new file.</para>
         /// </summary>
         public static void Write(string path, string text, string suffix = ".saving", bool replace = true) {
-            string target = path;
-            bool exists = false;
-            if (replace) {
-                if (new FileInfo(path).LinkTarget != null) {
-                    target = File.ResolveLinkTarget(path, returnFinalTarget: true)!.FullName;
-                }
-                exists = File.Exists(target);
-                if (exists) {
-                    // Renaming over a read-only file would replace it, where writing it in place stops.
-                    new FileStream(target, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete).Dispose();
+            string target = replace ? Opened(path) : path;
+            bool exists = replace && File.Exists(target);
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+            if (exists) {
+                // Renaming over a read-only file would replace it, where writing it in place stops.
+                new FileStream(target, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete).Dispose();
+                if (!OperatingSystem.IsWindows()) {
+                    // Created no more open than the file, so a private project's text is never readable by others.
+                    options.UnixCreateMode = File.GetUnixFileMode(target);
                 }
             }
             string partial = target + suffix;
-            FileStream stream;
+            File.Delete(partial);
             try {
-                stream = new FileStream(partial, FileMode.Create, FileAccess.Write, FileShare.None);
-            } catch (UnauthorizedAccessException) when (exists && !Path.Exists(partial)) {
-                File.WriteAllText(target, text, Encoding.UTF8);
-                return;
-            }
-            try {
-                using (stream) {
+                using (var stream = new FileStream(partial, options)) {
                     using var writer = new StreamWriter(stream, Encoding.UTF8, leaveOpen: true);
                     writer.Write(text);
                     writer.Flush();
                     stream.Flush(flushToDisk: true);
                 }
-                if (!exists) {
-                    File.Move(partial, target, overwrite: replace);
-                    return;
+                if (options.UnixCreateMode is UnixFileMode mode && !OperatingSystem.IsWindows()) {
+                    // The process's umask narrowed the mode it was created with.
+                    File.SetUnixFileMode(partial, mode);
                 }
-                if (!OperatingSystem.IsWindows()) {
-                    File.SetUnixFileMode(partial, File.GetUnixFileMode(target));
-                }
-                // On Windows this also keeps the file's attributes and access rules; elsewhere it renames.
-                File.Replace(partial, target, destinationBackupFileName: null, ignoreMetadataErrors: true);
+                // One rename, which leaves either file at the path. File.Replace can fail after removing the old one.
+                File.Move(partial, target, overwrite: replace);
             } finally {
                 File.Delete(partial);
             }
         }
+
+        /// <summary>The file opening <paramref name="path"/> reaches: the path itself unless it is a symbolic link.
+        /// A dangling link gives the file it names, which writing through it would create.</summary>
+        static string Opened(string path) {
+            if (new FileInfo(path).LinkTarget == null) {
+                return path;
+            }
+            // .NET reads a link's ".." from the name, but macOS and Linux read it after following linked folders.
+            if (!OperatingSystem.IsWindows()) {
+                var resolved = realpath(path, IntPtr.Zero);
+                if (resolved != IntPtr.Zero) {
+                    try {
+                        return Marshal.PtrToStringUTF8(resolved)!;
+                    } finally {
+                        free(resolved);
+                    }
+                }
+            }
+            return File.ResolveLinkTarget(path, returnFinalTarget: true)!.FullName;
+        }
+
+        [DllImport("libc", SetLastError = true)]
+        static extern IntPtr realpath([MarshalAs(UnmanagedType.LPUTF8Str)] string path, IntPtr resolved);
+
+        [DllImport("libc")]
+        static extern void free(IntPtr pointer);
     }
 }
