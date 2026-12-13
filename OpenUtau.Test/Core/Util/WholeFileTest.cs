@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Linq;
+using System.Runtime.Versioning;
 using System.Text;
 using Xunit;
 
@@ -105,7 +107,7 @@ namespace OpenUtau.Core.Util {
             Assert.Equal(new[] { target }, Directory.GetFileSystemEntries(Path.GetDirectoryName(target)!));
         }
 
-        [Fact]
+        [Fact, SupportedOSPlatform("linux"), SupportedOSPlatform("macos")]
         public void TheFileKeepsItsPermissions() {
             Assert.SkipWhen(OperatingSystem.IsWindows(), "Windows has no Unix file modes.");
             File.WriteAllText(path, "old project", Encoding.UTF8);
@@ -117,16 +119,59 @@ namespace OpenUtau.Core.Util {
             Assert.Equal(mode, File.GetUnixFileMode(path));
         }
 
-        [Fact]
-        public void AWritableFileInAFolderThatIsNotIsWrittenInPlace() {
+        /// <summary>Writing in place would cut the file off if the write stopped partway, so it isn't done.</summary>
+        [Fact, SupportedOSPlatform("linux"), SupportedOSPlatform("macos")]
+        public void AFileInAFolderWhereNoFileCanBeMadeIsRefusedAndKept() {
             Assert.SkipWhen(OperatingSystem.IsWindows(), "Windows has no Unix file modes.");
             File.WriteAllText(path, "old project", Encoding.UTF8);
             File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
 
+            Assert.Throws<UnauthorizedAccessException>(() => WholeFile.Write(path, "new project"));
+
+            Assert.Equal("old project", File.ReadAllText(path, Encoding.UTF8));
+            Assert.Equal(new[] { path }, Files());
+        }
+
+        /// <summary>Whatever is left where the new file goes, such as a link, is replaced and not written through.</summary>
+        [Fact]
+        public void ALinkWhereTheNewFileGoesIsNotWrittenThrough() {
+            Assert.SkipWhen(OperatingSystem.IsWindows(), "Making a link on Windows needs Developer Mode.");
+            File.WriteAllText(path, "old project", Encoding.UTF8);
+            var other = Path.Combine(directory, "other.txt");
+            File.WriteAllText(other, "other file", Encoding.UTF8);
+            File.CreateSymbolicLink(path + ".saving", other);
+
             WholeFile.Write(path, "new project");
 
             Assert.Equal("new project", File.ReadAllText(path, Encoding.UTF8));
-            Assert.Equal(new[] { path }, Files());
+            Assert.Equal("other file", File.ReadAllText(other, Encoding.UTF8));
+            Assert.Equal(new[] { other, path }, Files().Order());
+        }
+
+        /// <summary>A link's <c>..</c> after a linked folder leaves the folder the link leads to, as opening it does,
+        /// not the folder its name is in.</summary>
+        [Fact]
+        public void ALinkThroughALinkedFolderWritesTheFileItOpens() {
+            Assert.SkipWhen(OperatingSystem.IsWindows(), "Windows reads .. from the name, before following links.");
+            var session = Path.Combine(directory, "session");
+            var take = Path.Combine(directory, "archive", "take");
+            Directory.CreateDirectory(session);
+            Directory.CreateDirectory(take);
+            Directory.CreateSymbolicLink(Path.Combine(session, "current"), take);
+            var opened = Path.Combine(directory, "archive", "real.ustx");
+            var decoy = Path.Combine(session, "real.ustx");
+            File.WriteAllText(opened, "old project", Encoding.UTF8);
+            File.WriteAllText(decoy, "decoy", Encoding.UTF8);
+            var link = Path.Combine(session, "song.ustx");
+            File.CreateSymbolicLink(link, Path.Combine("current", "..", "real.ustx"));
+            Assert.Equal("old project", File.ReadAllText(link, Encoding.UTF8));
+
+            WholeFile.Write(link, "new project");
+
+            Assert.Equal("new project", File.ReadAllText(link, Encoding.UTF8));
+            Assert.Equal("new project", File.ReadAllText(opened, Encoding.UTF8));
+            Assert.Equal("decoy", File.ReadAllText(decoy, Encoding.UTF8));
+            Assert.NotNull(new FileInfo(link).LinkTarget);
         }
 
         [Fact]
