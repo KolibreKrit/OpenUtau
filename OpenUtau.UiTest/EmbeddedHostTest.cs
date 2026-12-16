@@ -1900,6 +1900,25 @@ namespace OpenUtau.UiTest {
             Assert.Equal(path, DocManager.Inst.Project.FilePath);
         });
 
+        // The empty project in its place would take the new file's name with none of the notes.
+        [Fact]
+        public void AProjectThatCouldntBeReadIsNeitherWrittenElsewhereNorMoved() => WithOpening((folder, opened) => {
+            var path = Path.Combine(folder, "broken.ustx");
+            File.WriteAllText(path, "ustx_version: 0.10\ntracks: [{track_name: \"unclosed\"\n");
+            HeadlessUi.Errors.Clear();
+            OpenAndWait(path);
+            Assert.Equal(path, EmbeddedHost.Unopened);
+
+            var own = Path.Combine(folder, "own.ustx");
+            Assert.Throws<InvalidOperationException>(() => EmbeddedHost.WriteAs(own));
+            Assert.False(File.Exists(own));
+            File.WriteAllText(own, "another file");
+            Assert.Throws<InvalidOperationException>(() => EmbeddedHost.Move(own));
+            Assert.Equal("", DocManager.Inst.Project.FilePath);
+            Assert.Equal("another file", File.ReadAllText(own));
+            HeadlessUi.Errors.Clear();
+        });
+
         [Fact]
         public void ACopyThatCantBeReadLeavesAnEmptyProjectNamingTheCopy() => WithOpening((folder, opened) => {
             var path = Saved(folder, "song.ustx");

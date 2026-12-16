@@ -409,7 +409,8 @@ namespace OpenUtau.App.Embedding {
 
         /// <summary>Writes the open project, with its unsaved changes, to <paramref name="path"/> as a save there would,
         /// for <see cref="MoveProject"/>. Until that the project keeps its file, and its changes stay unsaved. The file
-        /// appears whole or not at all, replacing any there.</summary>
+        /// appears whole or not at all, replacing any there. It fails if the project has no file, as the empty one in
+        /// place of an <see cref="Unopened"/> project doesn't.</summary>
         [UnmanagedCallersOnly]
         public static int WriteProjectAs(IntPtr path) => Guard("write project as", () => {
             if (!Usable) {
@@ -419,7 +420,12 @@ namespace OpenUtau.App.Embedding {
         });
 
         /// <summary>The managed part of <see cref="WriteProjectAs"/>.</summary>
-        public static void WriteAs(string path) => WriteFor(path, path);
+        public static void WriteAs(string path) {
+            if (!HasFile) {
+                throw new InvalidOperationException("The open project has no file");
+            }
+            WriteFor(path, path);
+        }
 
         /// <summary>Makes the file <see cref="WriteProjectAs"/> wrote the open project's own, as Save As would, keeping
         /// its Undo. It writes nothing, and the project's last file stays as it is. Call it before anything else changes
@@ -434,6 +440,9 @@ namespace OpenUtau.App.Embedding {
 
         /// <summary>The managed part of <see cref="MoveProject"/>.</summary>
         public static void Move(string path) {
+            if (!HasFile) {
+                throw new InvalidOperationException("The open project has no file");
+            }
             if (!File.Exists(path)) {
                 throw new FileNotFoundException("The project wasn't written there", path);
             }
@@ -1320,10 +1329,12 @@ namespace OpenUtau.App.Embedding {
         [UnmanagedCallersOnly]
         public static int HasChanges() => Usable && !DocManager.Inst.ChangesSaved ? 1 : 0;
 
+        static bool HasFile => !string.IsNullOrEmpty(DocManager.Inst.Project.FilePath);
+
         /// <summary>Saves the project to its file, as OpenUtau's Save does. False if the project has no file or
         /// OpenUtau couldn't write it, which OpenUtau itself only reports in a message.</summary>
         public static bool Save() {
-            if (string.IsNullOrEmpty(DocManager.Inst.Project.FilePath)) {
+            if (!HasFile) {
                 return false;
             }
             var save = new SaveProjectNotification("");
