@@ -1851,6 +1851,74 @@ namespace OpenUtau.UiTest {
             Assert.Equal("Edited", DocManager.Inst.Project.tracks[0].TrackName);
         });
 
+        // The application's Save As writes the project for its new place, saves the session that names it, and only then
+        // moves the project there, so a session it couldn't save leaves the project where it was.
+        [Fact]
+        public void AProjectMovesToTheFileWrittenForItWithItsUndoAndLeavesTheOldFile() => WithOpening((folder, opened) => {
+            var path = Saved(folder, "song.ustx");
+            OpenAndWait(path);
+            var saved = File.ReadAllText(path);
+            var project = DocManager.Inst.Project;
+            var wave = new UWavePart { FilePath = Path.Combine(folder, "take.wav"), name = "take", trackNo = 0 };
+            DocManager.Inst.StartUndoGroup("test");
+            DocManager.Inst.ExecuteCmd(new AddPartCommand(project, wave));
+            DocManager.Inst.ExecuteCmd(new RenameTrackCommand(project, project.tracks[0], "Edited"));
+            DocManager.Inst.EndUndoGroup();
+            var media = Directory.CreateDirectory(Path.Combine(folder, "new.media")).FullName;
+            var own = Path.Combine(media, "new.ustx");
+
+            EmbeddedHost.WriteAs(own);
+            Assert.Equal(path, project.FilePath);
+            Assert.False(DocManager.Inst.ChangesSaved);
+            Assert.Contains("../take.wav", File.ReadAllText(own).Replace('\\', '/'));
+
+            EmbeddedHost.Move(own);
+            Assert.Same(project, DocManager.Inst.Project);
+            Assert.Equal(new[] { path }, opened.files);
+            Assert.Equal(own, project.FilePath);
+            Assert.True(DocManager.Inst.ChangesSaved);
+            Assert.Equal(saved, File.ReadAllText(path));
+
+            DocManager.Inst.Undo();
+            Assert.NotEqual("Edited", project.tracks[0].TrackName);
+            Assert.False(DocManager.Inst.ChangesSaved);
+            DocManager.Inst.Redo();
+            Assert.True(DocManager.Inst.ChangesSaved);
+            DocManager.Inst.StartUndoGroup("test");
+            DocManager.Inst.ExecuteCmd(new RenameTrackCommand(project, project.tracks[0], "Later"));
+            DocManager.Inst.EndUndoGroup();
+            Assert.True(EmbeddedHost.Save());
+            Assert.Contains("Later", File.ReadAllText(own));
+            Assert.Equal(saved, File.ReadAllText(path));
+        });
+
+        [Fact]
+        public void AProjectDoesntMoveToAFileThatIsntThere() => WithOpening((folder, opened) => {
+            var path = Saved(folder, "song.ustx");
+            OpenAndWait(path);
+            Assert.Throws<FileNotFoundException>(() => EmbeddedHost.Move(Path.Combine(folder, "missing.ustx")));
+            Assert.Equal(path, DocManager.Inst.Project.FilePath);
+        });
+
+        // The empty project in its place would take the new file's name with none of the notes.
+        [Fact]
+        public void AProjectThatCouldntBeReadIsNeitherWrittenElsewhereNorMoved() => WithOpening((folder, opened) => {
+            var path = Path.Combine(folder, "broken.ustx");
+            File.WriteAllText(path, "ustx_version: 0.10\ntracks: [{track_name: \"unclosed\"\n");
+            HeadlessUi.Errors.Clear();
+            OpenAndWait(path);
+            Assert.Equal(path, EmbeddedHost.Unopened);
+
+            var own = Path.Combine(folder, "own.ustx");
+            Assert.Throws<InvalidOperationException>(() => EmbeddedHost.WriteAs(own));
+            Assert.False(File.Exists(own));
+            File.WriteAllText(own, "another file");
+            Assert.Throws<InvalidOperationException>(() => EmbeddedHost.Move(own));
+            Assert.Equal("", DocManager.Inst.Project.FilePath);
+            Assert.Equal("another file", File.ReadAllText(own));
+            HeadlessUi.Errors.Clear();
+        });
+
         [Fact]
         public void ACopyThatCantBeReadLeavesAnEmptyProjectNamingTheCopy() => WithOpening((folder, opened) => {
             var path = Saved(folder, "song.ustx");

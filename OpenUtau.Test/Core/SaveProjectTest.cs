@@ -107,6 +107,21 @@ namespace OpenUtau.Core {
         }
 
         [Fact]
+        public void ASaveAfterUndoingEveryChangeLeavesNoneUnsaved() {
+            Save(savedPath);
+            MakeEdit();
+            Assert.True(Save(""));
+            DocManager.Inst.Undo();
+            Assert.False(DocManager.Inst.ChangesSaved);
+
+            Assert.True(Save(""));
+            Assert.True(DocManager.Inst.ChangesSaved);
+
+            DocManager.Inst.Redo();
+            Assert.False(DocManager.Inst.ChangesSaved);
+        }
+
+        [Fact]
         public void FailedSaveKeepsChangesUnsaved() {
             Save(savedPath);
             MakeEdit();
