@@ -113,6 +113,9 @@ namespace OpenUtau.Core {
     /// </summary>
     public class SaveProjectNotification : UNotification {
         public string Path;
+        /// <summary>The file at <see cref="Path"/> already holds the project as it is, so the command only makes it the
+        /// project's file.</summary>
+        public bool Written { get; init; }
         /// <summary>Whether the file was written, once the command has run.</summary>
         public bool Saved { get; internal set; }
         public SaveProjectNotification(string path) {

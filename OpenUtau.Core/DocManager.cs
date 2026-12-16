@@ -344,7 +344,9 @@ namespace OpenUtau.Core {
                     string path = string.IsNullOrEmpty(saveProjectNotif.Path)
                         ? Project.FilePath
                         : saveProjectNotif.Path;
-                    if (!Format.Ustx.Save(path, Project)) {
+                    if (saveProjectNotif.Written) {
+                        Format.Ustx.Saved(path, Project);
+                    } else if (!Format.Ustx.Save(path, Project)) {
                         // The error is shown. The project keeps its file and its unsaved changes.
                         return;
                     }

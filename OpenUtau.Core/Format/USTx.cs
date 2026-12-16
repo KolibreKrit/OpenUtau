@@ -118,11 +118,8 @@ namespace OpenUtau.Core.Format {
                 project.FilePath = filePath;
                 project.BeforeSave();
                 WholeFile.Write(filePath, Yaml.DefaultSerializer.Serialize(project));
-                project.Saved = true;
                 project.AfterSave();
-                Preferences.Default.RecoveryPath = string.Empty;
-                Preferences.Save();
-                DocManager.Inst.Recovered = false;
+                Saved(filePath, project);
                 return true;
             } catch (Exception ex) {
                 project.FilePath = previousPath;
@@ -131,6 +128,16 @@ namespace OpenUtau.Core.Format {
                 DocManager.Inst.ExecuteCmd(new ErrorMessageNotification(e));
                 return false;
             }
+        }
+
+        /// <summary>Makes the file that holds the project as it is the project's own.</summary>
+        public static void Saved(string filePath, UProject project) {
+            project.ustxVersion = kUstxVersion;
+            project.FilePath = filePath;
+            project.Saved = true;
+            Preferences.Default.RecoveryPath = string.Empty;
+            Preferences.Save();
+            DocManager.Inst.Recovered = false;
         }
 
         public static void AutoSave(string filePath, UProject project) {
