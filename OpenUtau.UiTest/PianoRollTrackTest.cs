@@ -102,6 +102,8 @@ namespace OpenUtau.UiTest {
                 document.ExecuteCmd(new LoadPartNotification(parts[0], project, 0));
                 pianoRoll.AttachExpressions();
                 var notesVm = model.NotesViewModel;
+                // The first piano roll in a new home shows the tips, over the pixels the tests read.
+                notesVm.ShowTips = false;
                 // Show the notes' tones in the middle.
                 notesVm.TrackOffset = notesVm.TrackCount - 1 - 70;
                 HeadlessUi.Flush();
