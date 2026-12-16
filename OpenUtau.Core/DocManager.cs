@@ -349,9 +349,7 @@ namespace OpenUtau.Core {
                         return;
                     }
                     saveProjectNotif.Saved = true;
-                    if (undoQueue.Count > 0) {
-                        savedPoint = undoQueue.Last();
-                    }
+                    savedPoint = undoQueue.LastOrDefault();
                 } else if (cmd is LoadProjectNotification notification) {
                     undoQueue.Clear();
                     redoQueue.Clear();
