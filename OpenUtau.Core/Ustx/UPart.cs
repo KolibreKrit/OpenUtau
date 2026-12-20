@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using OpenUtau.Api;
 using OpenUtau.Core.Render;
@@ -382,16 +383,19 @@ namespace OpenUtau.Core.Ustx {
                 }
                 return;
             }
-            long generation = ++phraseGeneration;
+            // Mark the build pending before publishing its generation, so a render pass on another
+            // thread that reads the new generation waits for this build instead of the last one.
+            long generation = phraseGeneration + 1;
+            phraseGate.MarkPending(generation);
+            Volatile.Write(ref phraseGeneration, generation);
             var source = Pipeline.PhraseSource.FromPart(project, track, this, generation);
+            Pipeline.DocumentSnapshotStore.Inst.SetPart(this, source);
             if (source == null) {
-                lock (this) {
-                    renderPhrases.Clear();
-                }
+                // Nothing to build: the part has no phrases at this generation, so complete it
+                // now rather than leave waiters on it, and drop any earlier build still running.
+                ApplyPhrases(generation, Array.Empty<RenderPhrase>());
                 return;
             }
-            Pipeline.DocumentSnapshotStore.Inst.SetPart(this, source);
-            phraseGate.MarkPending(generation);
             var builder = Pipeline.PhraseSourceBuilder.Current;
             if (builder != null && builder.Push(source, this)) {
                 return;
@@ -401,19 +405,20 @@ namespace OpenUtau.Core.Ustx {
                 ApplyPhraseSourceResult(source, source.BuildPhrases());
             } catch (Exception e) {
                 Log.Error(e, "Failed to build phrase source {part}", Id);
-                lock (this) {
-                    renderPhrases.Clear();
-                }
-                phraseGate.MarkCompleted(generation);
+                ApplyPhrases(generation, Array.Empty<RenderPhrase>());
             }
         }
 
         internal void ApplyPhraseSourceResult(Pipeline.PhraseSource source, RenderPhrase[] phrases) {
+            ApplyPhrases(source.Generation, phrases);
+        }
+
+        void ApplyPhrases(long generation, RenderPhrase[] phrases) {
             bool applied;
             lock (this) {
-                applied = source.Generation > phraseAppliedGeneration;
+                applied = generation > phraseAppliedGeneration;
                 if (applied) {
-                    phraseAppliedGeneration = source.Generation;
+                    phraseAppliedGeneration = generation;
                     renderPhrases.Clear();
                     renderPhrases.AddRange(phrases);
                 }
@@ -421,7 +426,7 @@ namespace OpenUtau.Core.Ustx {
             if (!applied) {
                 return;
             }
-            phraseGate.MarkCompleted(source.Generation);
+            phraseGate.MarkCompleted(generation);
             if (DocManager.Inst.MainScheduler != null) {
                 RenderView.Inst.InvalidateAll();
             }
@@ -432,7 +437,7 @@ namespace OpenUtau.Core.Ustx {
         /// be called while holding the project lock.
         /// </summary>
         internal bool WaitPhraseSource(TimeSpan timeout) {
-            return phraseGate.WaitFor(phraseGeneration, timeout);
+            return phraseGate.WaitFor(Volatile.Read(ref phraseGeneration), timeout);
         }
 
         internal void SetPhonemizerResponse(PhonemizerResponse response) {
