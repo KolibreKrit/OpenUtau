@@ -37,6 +37,8 @@ namespace OpenUtau.Core.Pipeline {
         }
 
         class TestRenderer : IRenderer {
+            /// <summary>Runs while a snapshot asks whether to merge two phrases.</summary>
+            public Action OnMerge;
             public USingerType SingerType => USingerType.Classic;
             public bool SupportsRenderPitch => false;
             public bool SupportsExpression(UExpressionDescriptor descriptor) => false;
@@ -51,6 +53,10 @@ namespace OpenUtau.Core.Pipeline {
             public RenderPitchResult LoadRenderedPitch(RenderPhrase phrase) => null;
             public UExpressionDescriptor[] GetSuggestedExpressions(USinger singer, URenderSettings renderSettings) =>
                 Array.Empty<UExpressionDescriptor>();
+            public bool ShouldMergePhrases(UProject project, UTrack track, UPhoneme prev, UPhoneme next) {
+                OnMerge?.Invoke();
+                return false;
+            }
         }
 
         static (UProject Project, UTrack Track, UVoicePart Part) BuildFixture() {
@@ -194,6 +200,22 @@ namespace OpenUtau.Core.Pipeline {
         }
 
         /// <summary>
+        /// Validates the fixture's part, which its singer can sing, in the installed project, and waits for its
+        /// phrases to land.
+        /// </summary>
+        static void LandSungBuild(UProject project, UTrack track, UVoicePart part) {
+            DocManager.Inst.Project.parts.Clear();
+            DocManager.Inst.Project.parts.Add(part);
+            foreach (var phoneme in part.phonemes) {
+                phoneme.rawPosition = phoneme.position;
+                phoneme.rawPhoneme = phoneme.phoneme;
+            }
+            part.Validate(new ValidateOptions { SkipPhonemizer = true }, project, track);
+            Assert.True(part.WaitPhraseSource(TimeSpan.FromSeconds(5)));
+            Assert.NotEmpty(part.renderPhrases);
+        }
+
+        /// <summary>
         /// Gives every phoneme of the fixture's part one its singer has no sample for, as a voice
         /// that can't sing a part's words does, and validates the part.
         /// </summary>
@@ -209,6 +231,7 @@ namespace OpenUtau.Core.Pipeline {
         [Fact]
         public void APartWithoutPhonemesToSingHasNoBuildToWaitFor() {
             var (project, track, part) = BuildFixture();
+            LandSungBuild(project, track, part);
             ValidateWithUnsungPhonemes(project, track, part);
 
             Assert.True(part.WaitPhraseSource(TimeSpan.Zero));
@@ -229,13 +252,71 @@ namespace OpenUtau.Core.Pipeline {
             long generation = ++part.phraseGeneration;
             var earlier = PhraseSource.FromPart(project, track, part, generation);
             Assert.NotNull(earlier);
+            var earlierPhrases = earlier.BuildPhrases();
+            Assert.NotEmpty(earlierPhrases);
             part.phraseGate.MarkPending(generation);
             ValidateWithUnsungPhonemes(project, track, part);
 
-            part.ApplyPhraseSourceResult(earlier, earlier.BuildPhrases());
+            part.ApplyPhraseSourceResult(earlier, earlierPhrases);
 
             Assert.True(part.WaitPhraseSource(TimeSpan.Zero));
             Assert.Empty(part.renderPhrases);
+        }
+
+        [Fact]
+        public void ABuildThatFailsOnTheBuilderStillCompletes() {
+            var (project, track, part) = BuildFixture();
+            LandSungBuild(project, track, part);
+            long generation = ++part.phraseGeneration;
+            var source = PhraseSource.FromPart(project, track, part, generation);
+            // A phrase that runs past the part's phonemes, so building it throws.
+            source.PhraseGroups[0] = (0, source.Phonemes.Length + 1);
+            Assert.ThrowsAny<Exception>(() => source.BuildPhrases());
+            part.phraseGate.MarkPending(generation);
+            Assert.True(builder.Push(source, part));
+
+            Assert.True(part.WaitPhraseSource(TimeSpan.FromSeconds(5)));
+            Assert.Empty(part.renderPhrases);
+        }
+
+        [Fact]
+        public void AWaitWhileAPartIsSnapshottedWaitsForThatBuild() {
+            var (project, track, part) = BuildFixture();
+            LandSungBuild(project, track, part);
+            // A gap between the notes makes the snapshot ask the renderer whether to merge their phrases.
+            // A render pass on another thread waits for the part's build from there.
+            var note1 = part.notes.Last();
+            var phoneme1 = part.phonemes.Last();
+            note1.position = 600;
+            phoneme1.rawPosition = 600;
+            var renderer = (TestRenderer)track.RendererSettings.Renderer;
+            Task<bool> waited = null;
+            renderer.OnMerge = () => {
+                renderer.OnMerge = null;
+                using var started = new ManualResetEventSlim();
+                waited = Task.Run(() => {
+                    started.Set();
+                    return part.WaitPhraseSource(TimeSpan.FromSeconds(5));
+                });
+                started.Wait();
+                Thread.Sleep(100);
+            };
+            part.Validate(new ValidateOptions { SkipPhonemizer = true }, project, track);
+
+            Assert.NotNull(waited);
+            Assert.True(waited.Result);
+            Assert.Equal(2, part.renderPhrases.Count);
+        }
+
+        [Fact]
+        public void APartWithoutPhonemesToSingIsSnapshottedWithNoSource() {
+            var (project, track, part) = BuildFixture();
+            LandSungBuild(project, track, part);
+            ValidateWithUnsungPhonemes(project, track, part);
+
+            Assert.True(DocumentSnapshotStore.Inst.TryGetPart(part.Id, out var snapshot));
+            Assert.Null(snapshot.Source);
+            DocumentSnapshotStore.Inst.RemovePart(part.Id);
         }
     }
 
