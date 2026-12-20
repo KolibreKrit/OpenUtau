@@ -241,6 +241,8 @@ namespace OpenUtau.Core.Pipeline {
         [Fact]
         public void AnEmbeddingHostReadsAPartWithoutPhonemesToSingAsSilent() {
             var (project, track, part) = BuildFixture();
+            LandSungBuild(project, track, part);
+            Assert.Equal(DawAudio.PartState.Rendering, DawAudio.ReadPart(project, part, new MixPlanner()).State);
             ValidateWithUnsungPhonemes(project, track, part);
 
             Assert.Equal(DawAudio.PartState.Silent, DawAudio.ReadPart(project, part, new MixPlanner()).State);
