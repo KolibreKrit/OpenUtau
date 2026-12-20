@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using OpenUtau.Core.DawIntegration;
 using OpenUtau.Core.Render;
+using OpenUtau.Core.SignalChain;
 using OpenUtau.Core.Ustx;
 using Xunit;
 
@@ -211,6 +213,14 @@ namespace OpenUtau.Core.Pipeline {
 
             Assert.True(part.WaitPhraseSource(TimeSpan.Zero));
             Assert.Empty(part.renderPhrases);
+        }
+
+        [Fact]
+        public void AnEmbeddingHostReadsAPartWithoutPhonemesToSingAsSilent() {
+            var (project, track, part) = BuildFixture();
+            ValidateWithUnsungPhonemes(project, track, part);
+
+            Assert.Equal(DawAudio.PartState.Silent, DawAudio.ReadPart(project, part, new MixPlanner()).State);
         }
 
         [Fact]
