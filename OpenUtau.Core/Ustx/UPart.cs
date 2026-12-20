@@ -385,9 +385,9 @@ namespace OpenUtau.Core.Ustx {
             long generation = ++phraseGeneration;
             var source = Pipeline.PhraseSource.FromPart(project, track, this, generation);
             if (source == null) {
-                lock (this) {
-                    renderPhrases.Clear();
-                }
+                // Nothing to build: the part has no phrases at this generation, so complete it
+                // now rather than leave waiters on it, and drop any earlier build still running.
+                ApplyPhrases(generation, Array.Empty<RenderPhrase>());
                 return;
             }
             Pipeline.DocumentSnapshotStore.Inst.SetPart(this, source);
@@ -401,19 +401,20 @@ namespace OpenUtau.Core.Ustx {
                 ApplyPhraseSourceResult(source, source.BuildPhrases());
             } catch (Exception e) {
                 Log.Error(e, "Failed to build phrase source {part}", Id);
-                lock (this) {
-                    renderPhrases.Clear();
-                }
-                phraseGate.MarkCompleted(generation);
+                ApplyPhrases(generation, Array.Empty<RenderPhrase>());
             }
         }
 
         internal void ApplyPhraseSourceResult(Pipeline.PhraseSource source, RenderPhrase[] phrases) {
+            ApplyPhrases(source.Generation, phrases);
+        }
+
+        void ApplyPhrases(long generation, RenderPhrase[] phrases) {
             bool applied;
             lock (this) {
-                applied = source.Generation > phraseAppliedGeneration;
+                applied = generation > phraseAppliedGeneration;
                 if (applied) {
-                    phraseAppliedGeneration = source.Generation;
+                    phraseAppliedGeneration = generation;
                     renderPhrases.Clear();
                     renderPhrases.AddRange(phrases);
                 }
@@ -421,7 +422,7 @@ namespace OpenUtau.Core.Ustx {
             if (!applied) {
                 return;
             }
-            phraseGate.MarkCompleted(source.Generation);
+            phraseGate.MarkCompleted(generation);
             if (DocManager.Inst.MainScheduler != null) {
                 RenderView.Inst.InvalidateAll();
             }

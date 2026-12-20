@@ -70,13 +70,13 @@ namespace OpenUtau.Core.Pipeline {
             var part = new UVoicePart { trackNo = 0, position = 0 };
             project.parts.Add(part);
 
-            var note0 = UNote.Create();
+            var note0 = project.CreateNote();
             note0.position = 0;
             note0.duration = 480;
             note0.tone = 60;
             note0.lyric = "a";
             note0.ExtendedDuration = 480;
-            var note1 = UNote.Create();
+            var note1 = project.CreateNote();
             note1.position = 480;
             note1.duration = 480;
             note1.tone = 62;
@@ -188,6 +188,43 @@ namespace OpenUtau.Core.Pipeline {
             // Let the worker run and drain.
             Thread.Sleep(1000);
             Assert.NotEqual(generation, part.phraseAppliedGeneration);
+            Assert.Empty(part.renderPhrases);
+        }
+
+        /// <summary>
+        /// Gives every phoneme of the fixture's part one its singer has no sample for, as a voice
+        /// that can't sing a part's words does, and validates the part.
+        /// </summary>
+        static void ValidateWithUnsungPhonemes(UProject project, UTrack track, UVoicePart part) {
+            foreach (var phoneme in part.phonemes) {
+                phoneme.rawPosition = phoneme.position;
+                phoneme.rawPhoneme = "B";
+            }
+            part.Validate(new ValidateOptions { SkipPhonemizer = true }, project, track);
+            Assert.All(part.phonemes, phoneme => Assert.True(phoneme.Error));
+        }
+
+        [Fact]
+        public void APartWithoutPhonemesToSingHasNoBuildToWaitFor() {
+            var (project, track, part) = BuildFixture();
+            ValidateWithUnsungPhonemes(project, track, part);
+
+            Assert.True(part.WaitPhraseSource(TimeSpan.Zero));
+            Assert.Empty(part.renderPhrases);
+        }
+
+        [Fact]
+        public void AnEarlierBuildDoesNotLandOnAPartWithoutPhonemesToSing() {
+            var (project, track, part) = BuildFixture();
+            long generation = ++part.phraseGeneration;
+            var earlier = PhraseSource.FromPart(project, track, part, generation);
+            Assert.NotNull(earlier);
+            part.phraseGate.MarkPending(generation);
+            ValidateWithUnsungPhonemes(project, track, part);
+
+            part.ApplyPhraseSourceResult(earlier, earlier.BuildPhrases());
+
+            Assert.True(part.WaitPhraseSource(TimeSpan.Zero));
             Assert.Empty(part.renderPhrases);
         }
     }
