@@ -1,9 +1,8 @@
 using System;
 using System.IO;
 using System.Linq;
-using System.Threading;
 using System.Threading.Tasks;
-using OpenUtau.Core.Ustx;
+using OpenUtau.Core.Doc;
 using OpenUtau.Core.Util;
 using Xunit;
 
@@ -18,8 +17,7 @@ namespace OpenUtau.Core.DawIntegration {
 
         private readonly string directory;
         private readonly DawTestPlugin plugin;
-        private readonly Thread previousMainThread;
-        private readonly UProject previousProject;
+        private readonly ProjectDoc previousProject;
         private readonly string previousRecoveryPath;
         private DawManager? manager;
         private DateTime now = T0;
@@ -28,19 +26,16 @@ namespace OpenUtau.Core.DawIntegration {
             directory = Path.Combine(Path.GetTempPath(), "OpenUtauDawSaveTest", Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(directory);
             plugin = DawTestPlugin.Start("SavePlugin", Path.Combine(directory, "discovery"));
-            previousMainThread = DocManager.Inst.TakeMainThreadForTest(Thread.CurrentThread);
-            previousProject = DocManager.Inst.Project;
+            previousProject = DocManager.Inst.ProjectDoc;
             previousRecoveryPath = Preferences.Default.RecoveryPath;
         }
 
         public void Dispose() {
             manager?.Dispose();
             plugin.Dispose();
-            Execute(new LoadProjectNotification(previousProject));
-            DocManager.Inst.TakeMainThreadForTest(previousMainThread);
+            DocManager.Inst.ExecuteCmd(new LoadProjectNotification(previousProject));
             // A save that works clears the recovery file OpenUtau offers at startup.
             Preferences.Default.RecoveryPath = previousRecoveryPath;
-            Preferences.Save();
             try {
                 Directory.Delete(directory, recursive: true);
             } catch (Exception) {
@@ -48,20 +43,13 @@ namespace OpenUtau.Core.DawIntegration {
             }
         }
 
-        /// <summary>Runs a command as the UI thread does, inline on this thread.</summary>
-        private static void Execute(UCommand cmd) {
-            DocManager.Inst.TakeMainThreadForTest(Thread.CurrentThread);
-            DocManager.Inst.ExecuteCmd(cmd);
-        }
-
         /// <summary>A saved project, open in OpenUtau, with a plugin connected. Connecting subscribes the manager to every command.</summary>
         private async Task<DawManager> ConnectSavedProjectAsync(string path) {
-            Execute(new LoadProjectNotification(Format.Ustx.Create()));
-            Execute(new SaveProjectNotification(path));
+            DocManager.Inst.ExecuteCmd(new LoadProjectNotification(MutableProjectBridge.FromMutable(Format.Ustx.Create())));
+            Assert.True(DocManager.Inst.SaveProject(path));
             manager = new DawManager(null) {
                 UseTimerPump = false,
                 NowUtc = () => now,
-                ProjectSource = () => DocManager.Inst.Project,
             };
             await manager.ConnectAsync(plugin.Advertisement);
             return manager;
@@ -74,13 +62,13 @@ namespace OpenUtau.Core.DawIntegration {
             int before = plugin.Received.Count;
             int projectInfos = plugin.Received.Count(kind => kind == DawMessageKind.UpdateProjectInfo);
 
-            Execute(new SaveProjectNotification(Path.Combine(directory, "missing", "renamed.ustx")));
+            Assert.False(DocManager.Inst.SaveProject(Path.Combine(directory, "missing", "renamed.ustx")));
 
             Assert.False(openutau.Scheduler.HasPending);
-            Assert.Equal(savedPath, DocManager.Inst.Project.FilePath);
+            Assert.Equal(savedPath, DocManager.Inst.ProjectDoc.FilePath);
 
             // Save writes the file the plugin already knows, which changes only the project info.
-            Execute(new SaveProjectNotification(""));
+            Assert.True(DocManager.Inst.SaveProject());
             now += DawSyncScheduler.DefaultSlowDebounce;
             await openutau.PumpOnceAsync();
             await plugin.WaitForCountAsync(DawMessageKind.UpdateProjectInfo, projectInfos + 1);

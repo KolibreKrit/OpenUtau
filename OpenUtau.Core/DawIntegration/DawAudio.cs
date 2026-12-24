@@ -57,23 +57,21 @@ namespace OpenUtau.Core.DawIntegration {
         /// </returns>
         public static bool TryExtractPart(UProject project, UVoicePart part, out float[] samples) {
             samples = Array.Empty<float>();
-            OpenUtau.Core.Render.RenderPartRequest? request;
+            IReadOnlyList<Render.RenderPhrase> phrases;
             try {
                 // Wait for the latest phrase build so the extraction targets
                 // the current phrases.
-                part.WaitPhraseSource(TimeSpan.FromSeconds(10));
-                request = part.GetRenderRequest();
+                var workGraph = Execution.AppSession.Current.WorkGraph;
+                workGraph.WaitPhraseBuild(part.Id, TimeSpan.FromSeconds(10));
+                phrases = workGraph.GetRenderPhrases(part);
             } catch {
                 // An invalid part simply cannot be extracted.
                 return false;
             }
-            if (request == null) {
-                return false;
-            }
-            var placements = new (ulong hash, double startMs, double endMs)[request.phrases.Length];
-            for (int i = 0; i < request.phrases.Length; ++i) {
-                (placements[i].startMs, placements[i].endMs) = request.phrases[i].Layout.Range;
-                placements[i].hash = request.phrases[i].hash;
+            var placements = new (ulong hash, double startMs, double endMs)[phrases.Count];
+            for (int i = 0; i < phrases.Count; ++i) {
+                (placements[i].startMs, placements[i].endMs) = phrases[i].Layout.Range;
+                placements[i].hash = phrases[i].hash;
             }
             return TryExtractPart(project, part, PlaybackManager.Inst.MixPlanner, placements, out samples);
         }
@@ -84,11 +82,19 @@ namespace OpenUtau.Core.DawIntegration {
             placements = placements.ToArray();
             // Completeness gate: a part is extractable only once every current phrase
             // has rendered pcm — the planner's IsPartReady carries that invariant.
-            if (!planner.IsPartReady(part, placements.Select(p => p.hash))) {
+            if (!planner.IsPartReady(part.Id, placements.Select(p => p.hash))) {
                 return false;
             }
-            return TryMix(planner, part, placements, project.timeAxis.TickPosToMsPos(part.position),
-                project.timeAxis.TickPosToMsPos(part.End), out samples);
+            double startMs, endMs;
+            if (Execution.AppSession.Current.DocStore.TryGetForProject(project, out var doc) &&
+                doc.TryGetPart(part.Id, out var partDoc)) {
+                startMs = doc.TimeAxis.TickPosToMsPos(partDoc.Position);
+                endMs = doc.TimeAxis.TickPosToMsPos(partDoc.End);
+            } else {
+                startMs = project.timeAxis.TickPosToMsPos(part.position);
+                endMs = project.timeAxis.TickPosToMsPos(part.End);
+            }
+            return TryMix(planner, part.Id, placements, startMs, endMs, out samples);
         }
 
         /// <summary>How far a voice part's audio has got, as <see cref="ReadPart"/> finds it.</summary>
@@ -108,7 +114,7 @@ namespace OpenUtau.Core.DawIntegration {
             /// each phrase, so the same phrases in the same window have the same key. 0 unless the part is ready.</summary>
             public ulong Key { get; internal set; }
             internal MixPlanner Planner = null!;
-            internal UPart Part = null!;
+            internal Guid PartId;
             internal (ulong hash, double startMs, double endMs)[] Phrases = Array.Empty<(ulong, double, double)>();
             internal double StartMs, EndMs;
 
@@ -117,7 +123,7 @@ namespace OpenUtau.Core.DawIntegration {
             /// dropped a phrase's audio, as a failed render or clearing the phrase cache does.</summary>
             public bool TryMix(out float[] samples) {
                 samples = Array.Empty<float>();
-                return State == PartState.Ready && DawAudio.TryMix(Planner, Part, Phrases, StartMs, EndMs, out samples);
+                return State == PartState.Ready && DawAudio.TryMix(Planner, PartId, Phrases, StartMs, EndMs, out samples);
             }
         }
 
@@ -127,34 +133,31 @@ namespace OpenUtau.Core.DawIntegration {
         /// last edit. A part waiting for any of those is <see cref="PartState.Rendering"/>, and nothing tells when its
         /// phrase build lands, so a caller waiting for it reads again.
         /// </summary>
-        public static PartAudio ReadPart(UProject project, UVoicePart part, MixPlanner planner) {
-            var rendering = new PartAudio { State = PartState.Rendering };
-            if (Util.Preferences.Default.SkipRenderingMutedTracks
-                && part.trackNo >= 0 && part.trackNo < project.tracks.Count && project.tracks[part.trackNo].Muted) {
+        public static PartAudio ReadPart(Doc.ProjectDoc project, Doc.VoicePartDoc part, MixPlanner planner) {
+            if (Util.Preferences.Default.SkipRenderingMutedTracks && project.GetTrackByNo(part.TrackNo)?.Muted == true) {
                 return new PartAudio { State = PartState.Silent };
             }
-            if (!part.PhonemesUpToDate || !part.WaitPhraseSource(TimeSpan.Zero)) {
-                return rendering;
+            var workGraph = Execution.AppSession.Current.WorkGraph;
+            if (!workGraph.IsPartBuilt(part.Id)) {
+                return new PartAudio { State = PartState.Rendering };
             }
-            var phrases = part.GetRenderRequest().phrases;
-            var placements = new (ulong hash, double startMs, double endMs)[phrases.Length];
-            for (int i = 0; i < phrases.Length; ++i) {
-                (placements[i].startMs, placements[i].endMs) = phrases[i].Layout.Range;
-                placements[i].hash = phrases[i].hash;
-            }
-            return ReadPart(planner, part, placements,
-                project.timeAxis.TickPosToMsPos(part.position), project.timeAxis.TickPosToMsPos(part.End));
+            // A part with nothing to sing, or whose build failed, has no phrases.
+            var placements = workGraph.TryGetRenderPhrases(part.Id, out var phrases)
+                ? phrases.Select(phrase => (phrase.hash, phrase.Layout.StartMs, phrase.Layout.EndMs)).ToArray()
+                : Array.Empty<(ulong hash, double startMs, double endMs)>();
+            return ReadPart(planner, part.Id, placements,
+                project.TimeAxis.TickPosToMsPos(part.Position), project.TimeAxis.TickPosToMsPos(part.End));
         }
 
-        internal static PartAudio ReadPart(MixPlanner planner, UPart part,
+        internal static PartAudio ReadPart(MixPlanner planner, Guid partId,
                 (ulong hash, double startMs, double endMs)[] phrases, double startMs, double endMs) {
             if (phrases.Length == 0) {
                 return new PartAudio { State = PartState.Silent };
             }
             // Until a render begins after an edit, the planner's session is the last render's, with every slot ready,
             // so each phrase must also have audio of its own.
-            if (!planner.IsPartReady(part, phrases.Select(p => p.hash))
-                || !phrases.All(p => planner.TryGetPhrasePcm(part, p.hash, out _))) {
+            if (!planner.IsPartReady(partId, phrases.Select(p => p.hash))
+                || !phrases.All(p => planner.TryGetPhrasePcm(partId, p.hash, out _))) {
                 return new PartAudio { State = PartState.Rendering };
             }
             var key = new byte[16 + phrases.Length * 24];
@@ -170,20 +173,20 @@ namespace OpenUtau.Core.DawIntegration {
                 State = PartState.Ready,
                 Key = XXH64.DigestOf(key),
                 Planner = planner,
-                Part = part,
+                PartId = partId,
                 Phrases = phrases,
                 StartMs = startMs,
                 EndMs = endMs,
             };
         }
 
-        static bool TryMix(MixPlanner planner, UPart part,
+        static bool TryMix(MixPlanner planner, Guid partId,
                 IEnumerable<(ulong hash, double startMs, double endMs)> placements, double startMs, double endMs,
                 out float[] samples) {
             samples = Array.Empty<float>();
             // A phrase whose audio the planner has dropped since, as a failed render or clearing the cache does, would
             // leave a gap.
-            if (!MixPlanner.TryGetPartPlacements(planner, part, placements, out var pcmList)
+            if (!MixPlanner.TryGetPartPlacements(planner, partId, isWavePart: false, placements, out var pcmList)
                 || pcmList.Count != placements.Count()) {
                 return false;
             }

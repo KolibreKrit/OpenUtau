@@ -19,7 +19,7 @@ namespace OpenUtau.Core.DawIntegration {
         private static MixPlanner NewPlanner(UVoicePart part, bool ready = true) {
             var planner = new MixPlanner();
             planner.BeginSession(new[] {
-                new MixPlanner.SlotSpec(part, part.trackNo, 1, 0, RampDurationMs, 2),
+                new MixPlanner.SlotSpec(part.Id, part.trackNo, 1, 0, RampDurationMs, 2),
             });
             if (ready) {
                 int length = RampDurationMs * DawAudio.SampleRate / 1000 * DawAudio.Channels;
@@ -27,7 +27,7 @@ namespace OpenUtau.Core.DawIntegration {
                 for (int i = 0; i < length; i++) {
                     ramp[i] = i;
                 }
-                planner.RegisterPcm(part, 1, 0, RampDurationMs, 2, ramp);
+                planner.RegisterPcm(part.Id, 1, 0, RampDurationMs, 2, ramp);
             }
             return planner;
         }
@@ -225,8 +225,8 @@ namespace OpenUtau.Core.DawIntegration {
             // A stereo slot at 0 ms, 500 ms, exactly what the engine would place for this part.
             var samples = Enumerable.Range(0, 44100 * 2).Select(i => i / 100000f).ToArray();
             var planner = new MixPlanner();
-            planner.BeginSession(new[] { new MixPlanner.SlotSpec(part, 0, 1, 0, 500, 2) });
-            planner.RegisterPcm(part, 1, 0, 500, 2, samples);
+            planner.BeginSession(new[] { new MixPlanner.SlotSpec(part.Id, 0, 1, 0, 500, 2) });
+            planner.RegisterPcm(part.Id, 1, 0, 500, 2, samples);
 
             Assert.True(DawAudio.TryExtractPart(project, part, planner, new[] { (1UL, 0.0, 500.0) }, out float[] extracted));
 
@@ -241,8 +241,8 @@ namespace OpenUtau.Core.DawIntegration {
         public void ReadingAPartTellsRenderedFromRendering() {
             var part = new UVoicePart { trackNo = 0, position = 480, duration = 480 };
 
-            var rendering = DawAudio.ReadPart(NewPlanner(part, ready: false), part, Placements(), 500, 1000);
-            var ready = DawAudio.ReadPart(NewPlanner(part), part, Placements(), 500, 1000);
+            var rendering = DawAudio.ReadPart(NewPlanner(part, ready: false), part.Id, Placements(), 500, 1000);
+            var ready = DawAudio.ReadPart(NewPlanner(part), part.Id, Placements(), 500, 1000);
 
             Assert.Equal(DawAudio.PartState.Rendering, rendering.State);
             Assert.False(rendering.TryMix(out _));
@@ -254,19 +254,25 @@ namespace OpenUtau.Core.DawIntegration {
         public void APartWithNothingToSingIsSilent() {
             var project = NewProject();
             var part = new UVoicePart { trackNo = 0, position = 0, duration = 480 };
+            project.parts.Add(part);
+            var doc = Doc.MutableProjectBridge.FromMutable(project);
+            Assert.True(doc.TryGetVoicePart(part.Id, out var voice));
+            // Until OpenUtau has gone through the part, whether it sings isn't known.
+            Assert.Equal(DawAudio.PartState.Rendering, DawAudio.ReadPart(doc, voice!, new MixPlanner()).State);
+            Execution.AppSession.Current.WorkGraph.GetOrCreatePartState(part.Id);
 
-            Assert.Equal(DawAudio.PartState.Silent, DawAudio.ReadPart(project, part, new MixPlanner()).State);
+            Assert.Equal(DawAudio.PartState.Silent, DawAudio.ReadPart(doc, voice!, new MixPlanner()).State);
             Assert.Equal(DawAudio.PartState.Silent,
-                DawAudio.ReadPart(new MixPlanner(), part, Array.Empty<(ulong, double, double)>(), 0, 500).State);
+                DawAudio.ReadPart(new MixPlanner(), part.Id, Array.Empty<(ulong, double, double)>(), 0, 500).State);
         }
 
         [Fact]
         public void TheKeyNamesTheWindowAndEachPhrase() {
             var part = new UVoicePart { trackNo = 0, position = 480, duration = 480 };
             var planner = NewPlanner(part);
-            planner.RegisterPcm(part, 2, 0, RampDurationMs, 2, new float[DawAudio.MsToInterleavedIndex(RampDurationMs)]);
+            planner.RegisterPcm(part.Id, 2, 0, RampDurationMs, 2, new float[DawAudio.MsToInterleavedIndex(RampDurationMs)]);
             ulong Key((ulong, double, double)[] phrases, double startMs, double endMs) =>
-                DawAudio.ReadPart(planner, part, phrases, startMs, endMs).Key;
+                DawAudio.ReadPart(planner, part.Id, phrases, startMs, endMs).Key;
 
             ulong key = Key(Placements(), 500, 1000);
 
@@ -281,7 +287,7 @@ namespace OpenUtau.Core.DawIntegration {
         public void APhraseAnEditMadeIsRenderingWhileTheLastRenderIsReady() {
             var part = new UVoicePart { trackNo = 0, position = 480, duration = 480 };
 
-            var edited = DawAudio.ReadPart(NewPlanner(part), part, new[] { (2UL, 0.0, (double)RampDurationMs) }, 500, 1000);
+            var edited = DawAudio.ReadPart(NewPlanner(part), part.Id, new[] { (2UL, 0.0, (double)RampDurationMs) }, 500, 1000);
 
             Assert.Equal(DawAudio.PartState.Rendering, edited.State);
         }
@@ -291,16 +297,16 @@ namespace OpenUtau.Core.DawIntegration {
             var part = new UVoicePart { trackNo = 0, position = 0, duration = 480 };
             var planner = new MixPlanner();
             planner.BeginSession(new[] {
-                new MixPlanner.SlotSpec(part, 0, 1, 0, 250, 2),
-                new MixPlanner.SlotSpec(part, 0, 2, 250, 250, 2),
+                new MixPlanner.SlotSpec(part.Id, 0, 1, 0, 250, 2),
+                new MixPlanner.SlotSpec(part.Id, 0, 2, 250, 250, 2),
             });
             var pcm = new float[DawAudio.MsToInterleavedIndex(250)];
-            planner.RegisterPcm(part, 1, 0, 250, 2, pcm);
-            planner.RegisterPcm(part, 2, 250, 250, 2, pcm);
-            var audio = DawAudio.ReadPart(planner, part, new[] { (1UL, 0.0, 250.0), (2UL, 250.0, 500.0) }, 0, 500);
+            planner.RegisterPcm(part.Id, 1, 0, 250, 2, pcm);
+            planner.RegisterPcm(part.Id, 2, 250, 250, 2, pcm);
+            var audio = DawAudio.ReadPart(planner, part.Id, new[] { (1UL, 0.0, 250.0), (2UL, 250.0, 500.0) }, 0, 500);
             Assert.True(audio.TryMix(out _));
 
-            planner.MarkFailed(part, 2);
+            planner.MarkFailed(part.Id, 2);
 
             Assert.False(audio.TryMix(out _));
         }
@@ -312,7 +318,7 @@ namespace OpenUtau.Core.DawIntegration {
             var planner = NewPlanner(part);
 
             Assert.True(DawAudio.TryExtractPart(project, part, planner, Placements(), out float[] extracted));
-            Assert.True(DawAudio.ReadPart(planner, part, Placements(), 500, 1000).TryMix(out float[] mixed));
+            Assert.True(DawAudio.ReadPart(planner, part.Id, Placements(), 500, 1000).TryMix(out float[] mixed));
 
             Assert.Equal(extracted, mixed);
         }

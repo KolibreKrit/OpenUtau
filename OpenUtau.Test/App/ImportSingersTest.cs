@@ -10,6 +10,7 @@ using OpenUtau.Api;
 using OpenUtau.App.Embedding;
 using OpenUtau.Classic;
 using OpenUtau.Core;
+using OpenUtau.Core.Doc;
 using OpenUtau.Core.Ustx;
 using OpenUtau.Plugin.Builtin;
 using Xunit;
@@ -56,17 +57,18 @@ namespace OpenUtau.Test.App {
 
         // The phonemizer a track starts on when a singer is chosen for it in a language, and what the import reports
         // that singer can't sing.
-        static (Phonemizer phonemizer, string[] unsung) Choose(ClassicSinger singer, UProject project, string language, string phonemizer = "") {
+        static (PhonemizerFactory phonemizer, string[] unsung, ProjectDoc chosen) Choose(ClassicSinger singer, UProject project, string language, string phonemizer = "") {
             SingerManager.Inst.Singers.Add(singer.Id, singer);
             try {
-                ImportSingers.Select(project, JsonSerializer.Serialize(new {
+                var chosen = ImportSingers.Select(MutableProjectBridge.FromMutable(project), JsonSerializer.Serialize(new {
                     tracks = new[] { new { svcoverSinger = new { id = singer.Id, phonemizer, language } } }
                 }));
-                using var report = JsonDocument.Parse(ImportSingers.ReportOf(project));
+                using var report = JsonDocument.Parse(ImportSingers.ReportOf(chosen));
                 var track = report.RootElement.GetProperty("tracks")[0];
-                Assert.Equal(project.tracks[0].Phonemizer.Id, track.GetProperty("phonemizer").GetString());
-                Assert.Equal(project.tracks[0].Phonemizer.Tag, track.GetProperty("phonemizerName").GetString());
-                return (project.tracks[0].Phonemizer, track.GetProperty("unsung").EnumerateArray().Select(word => word.GetString()!).ToArray());
+                var factory = PhonemizerFactory.Get(chosen.Tracks[0].PhonemizerName!)!;
+                Assert.Equal(factory.Id, track.GetProperty("phonemizer").GetString());
+                Assert.Equal(factory.tag, track.GetProperty("phonemizerName").GetString());
+                return (factory, track.GetProperty("unsung").EnumerateArray().Select(word => word.GetString()!).ToArray(), chosen);
             } finally {
                 SingerManager.Inst.Singers.Remove(singer.Id);
             }
@@ -74,8 +76,8 @@ namespace OpenUtau.Test.App {
 
         [Fact]
         public void AJapaneseSingerChosenForAnEnglishTrackSingsItThroughEnToJa() {
-            var (phonemizer, unsung) = Choose(Bank("ja_cv"), Song("hello", "world", "think", "love [l ah v]"), "english");
-            Assert.IsType<ENtoJAPhonemizer>(phonemizer);
+            var (phonemizer, unsung, _) = Choose(Bank("ja_cv"), Song("hello", "world", "think", "love [l ah v]"), "english");
+            Assert.Equal(typeof(ENtoJAPhonemizer), phonemizer.type);
             Assert.Empty(unsung);
         }
 
@@ -123,54 +125,54 @@ namespace OpenUtau.Test.App {
             var enToJa = PhonemizerFactory.Get(typeof(ENtoJAPhonemizer)).Id;
             var project = Song("hello", "+");
             project.parts.OfType<UVoicePart>().Single().notes.Last().position += 480;
-            var (_, unsung) = Choose(Bank("ja_cv"), project, "english", enToJa);
+            var (_, unsung, _) = Choose(Bank("ja_cv"), project, "english", enToJa);
             Assert.DoesNotContain("+", unsung);
         }
 
         [Fact]
         public void TheReportSaysWhenATrackSingsItsClosestSoundsAndLeavesOutWhatIsNoWord() {
             var project = Song("hello", "-", "R", "br", "world");
-            var (_, unsung) = Choose(Bank("ja_cv"), project, "english");
+            var (_, unsung, chosen) = Choose(Bank("ja_cv"), project, "english");
             Assert.Empty(unsung);
-            using var report = JsonDocument.Parse(ImportSingers.ReportOf(project));
+            using var report = JsonDocument.Parse(ImportSingers.ReportOf(chosen));
             Assert.True(report.RootElement.GetProperty("tracks")[0].GetProperty("closestSounds").GetBoolean());
 
-            var (_, own) = Choose(Bank("ja_cv", typeof(JapanesePresampPhonemizer)), Song("は", "-", "R", "br", "zxqv"), "japanese");
+            var (_, own, _) = Choose(Bank("ja_cv", typeof(JapanesePresampPhonemizer)), Song("は", "-", "R", "br", "zxqv"), "japanese");
             Assert.Equal(new[] { "zxqv" }, own);
         }
 
         [Fact]
         public void AnEnglishBankWithoutADefaultSingsAnEnglishTrackThroughItsOwnSymbols() {
-            var (phonemizer, unsung) = Choose(Bank("en_delta7"), Song("love"), "english");
-            Assert.IsType<EnXSampaPhonemizer>(phonemizer);
+            var (phonemizer, unsung, _) = Choose(Bank("en_delta7"), Song("love"), "english");
+            Assert.Equal(typeof(EnXSampaPhonemizer), phonemizer.type);
             Assert.Empty(unsung);
         }
 
         [Fact]
         public void ASingerOfTheTracksLanguageKeepsItsPhonemizer() {
-            var (phonemizer, _) = Choose(Bank("ja_cv", typeof(ArpasingPhonemizer)), Song("hello"), "english");
-            Assert.IsType<ArpasingPhonemizer>(phonemizer);
+            var (phonemizer, _, _) = Choose(Bank("ja_cv", typeof(ArpasingPhonemizer)), Song("hello"), "english");
+            Assert.Equal(typeof(ArpasingPhonemizer), phonemizer.type);
         }
 
         [Fact]
         public void APhonemizerChosenByHandStaysAndTheReportNamesWhatItCantSing() {
             var factory = PhonemizerFactory.Get(typeof(ArpasingPhonemizer));
-            var (phonemizer, unsung) = Choose(Bank("ja_cv"), Song("hello", "world", "hello"), "english", factory.Id);
-            Assert.IsType<ArpasingPhonemizer>(phonemizer);
+            var (phonemizer, unsung, _) = Choose(Bank("ja_cv"), Song("hello", "world", "hello"), "english", factory.Id);
+            Assert.Equal(typeof(ArpasingPhonemizer), phonemizer.type);
             Assert.Equal(new[] { "hello", "world" }, unsung);
         }
 
         [Fact]
         public void ASingerNoPhonemizerFitsKeepsItsOwnAndTheReportNamesItsWords() {
-            var (phonemizer, unsung) = Choose(Bank("zh_cvvc", typeof(ChineseCVVCPhonemizer)), Song("hello", "world"), "english");
-            Assert.IsType<ChineseCVVCPhonemizer>(phonemizer);
+            var (phonemizer, unsung, _) = Choose(Bank("zh_cvvc", typeof(ChineseCVVCPhonemizer)), Song("hello", "world"), "english");
+            Assert.Equal(typeof(ChineseCVVCPhonemizer), phonemizer.type);
             Assert.Equal(new[] { "hello", "world" }, unsung);
         }
 
         [Fact]
         public void AJapaneseTrackOnAJapaneseBankWithoutADefaultKeepsWhatSingsIt() {
-            var (phonemizer, unsung) = Choose(Bank("ja_cv"), Song("は", "か"), "japanese");
-            Assert.IsType<DefaultPhonemizer>(phonemizer);
+            var (phonemizer, unsung, _) = Choose(Bank("ja_cv"), Song("は", "か"), "japanese");
+            Assert.Equal(typeof(DefaultPhonemizer), phonemizer.type);
             Assert.Empty(unsung);
         }
 
@@ -180,11 +182,11 @@ namespace OpenUtau.Test.App {
             SingerManager.Inst.Singers.Add(singer.Id, singer);
             try {
                 var project = new UProject();
-                project.tracks[0].Phonemizer = PhonemizerFactory.Get(typeof(ArpasingPhonemizer)).Create();
-                ImportSingers.Select(project, JsonSerializer.Serialize(new {
+                project.tracks[0].phonemizer = PhonemizerFactory.Get(typeof(ArpasingPhonemizer)).Id;
+                var chosen = ImportSingers.Select(MutableProjectBridge.FromMutable(project), JsonSerializer.Serialize(new {
                     tracks = new[] { new { svcoverSinger = new { id = singer.Id, phonemizer = "" } } }
                 }));
-                Assert.IsType<DefaultPhonemizer>(project.tracks[0].Phonemizer);
+                Assert.Equal(typeof(DefaultPhonemizer).FullName, chosen.Tracks[0].PhonemizerName);
             } finally {
                 SingerManager.Inst.Singers.Remove(singer.Id);
             }
@@ -203,15 +205,14 @@ namespace OpenUtau.Test.App {
                 Assert.Contains(catalog.RootElement.GetProperty("singers").EnumerateArray(),
                     entry => entry.GetProperty("id").GetString() == singer.Id
                         && entry.GetProperty("name").GetString() == singer.Name);
-                var original = project.tracks[0].Phonemizer;
-                ImportSingers.Select(project, JsonSerializer.Serialize(new {
+                var original = MutableProjectBridge.FromMutable(project);
+                var chosen = ImportSingers.Select(original, JsonSerializer.Serialize(new {
                     tracks = new object[] { new { }, new {
                         svcoverSinger = new { id = singer.Id, phonemizer = factory.Id }
                     } }
                 }));
-                Assert.Same(original, project.tracks[0].Phonemizer);
-                Assert.Same(singer, project.tracks[1].Singer);
-                Assert.Equal(factory.Id, project.tracks[1].Phonemizer.Id);
+                Assert.Same(original.Tracks[0], chosen.Tracks[0]);
+                Assert.Equal((singer.Id, factory.Id), (chosen.Tracks[1].SingerId, chosen.Tracks[1].PhonemizerName));
                 var folder = Path.Combine(Path.GetTempPath(), "ImportSinger-" + Guid.NewGuid());
                 Directory.CreateDirectory(folder);
                 try {
@@ -226,8 +227,8 @@ namespace OpenUtau.Test.App {
                     Assert.Equal(JsonValueKind.Null, report.RootElement.GetProperty("tracks")[0].GetProperty("singer").ValueKind);
                     Assert.Equal("Chosen singer", report.RootElement.GetProperty("tracks")[1].GetProperty("singer").GetString());
                     var imported = global::OpenUtau.Core.Format.Ustx.Load(destination);
-                    Assert.Equal(singer.Id, imported.tracks[1].Singer.Id);
-                    Assert.Equal(factory.Id, imported.tracks[1].Phonemizer.Id);
+                    Assert.Equal(singer.Id, imported.tracks[1].singer);
+                    Assert.Equal(factory.Id, imported.tracks[1].phonemizer);
                     svp["tracks"]![1]!["svcoverSinger"]!["id"] = "not-installed";
                     File.WriteAllText(source, svp.ToJsonString());
                     var rejected = Path.Combine(folder, "rejected.ustx");

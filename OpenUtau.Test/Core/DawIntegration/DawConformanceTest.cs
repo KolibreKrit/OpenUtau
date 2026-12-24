@@ -50,9 +50,8 @@ namespace OpenUtau.Core.DawIntegration {
         }
 
         /// <summary>An edit that is not a notification, i.e. something that changed the document.</summary>
-        private sealed class FakeEdit : UCommand {
-            public override void Execute() { }
-            public override void Unexecute() { }
+        private sealed class FakeEdit : DocEditCommand {
+            public override Doc.ProjectDoc Reduce(Doc.ProjectDoc doc) => doc;
             public override string ToString() => "fake edit";
         }
 
@@ -117,10 +116,13 @@ namespace OpenUtau.Core.DawIntegration {
             // manager's response path and the test's expected bytes read this planner.
             AddPhrase(built, built.tracks[0], lead, 0, 480);
             AddPhrase(built, built.tracks[1], harmony, 0, 960);
+            var workGraph = OpenUtau.Core.Execution.AppSession.Current.WorkGraph;
+            var leadPhrases = workGraph.GetRenderPhrases(lead);
+            var harmonyPhrases = workGraph.GetRenderPhrases(harmony);
             var planner = PlaybackManager.Inst.MixPlanner;
             planner.BeginSession(new[] {
-                new MixPlanner.SlotSpec(lead, 0, lead.renderPhrases[0].hash, 0, 2000, 2),
-                new MixPlanner.SlotSpec(harmony, 1, harmony.renderPhrases[0].hash, 0, 2000, 2),
+                new MixPlanner.SlotSpec(lead.Id, 0, leadPhrases[0].hash, 0, 2000, 2),
+                new MixPlanner.SlotSpec(harmony.Id, 1, harmonyPhrases[0].hash, 0, 2000, 2),
             });
             foreach (var part in new[] { lead, harmony }) {
                 int length = 2000 * DawAudio.SampleRate / 1000 * DawAudio.Channels;
@@ -128,7 +130,7 @@ namespace OpenUtau.Core.DawIntegration {
                 for (int i = 0; i < length; i++) {
                     ramp[i] = i;
                 }
-                planner.RegisterPcm(part, part.renderPhrases[0].hash, 0, 2000, 2, ramp);
+                planner.RegisterPcm(part.Id, workGraph.GetRenderPhrases(part)[0].hash, 0, 2000, 2, ramp);
             }
             return built;
         }
@@ -139,15 +141,9 @@ namespace OpenUtau.Core.DawIntegration {
             note.duration = dur;
             note.tone = 60;
             note.lyric = "a";
-            note.ExtendedDuration = dur;
             part.notes.Add(note);
-            var phoneme = new UPhoneme { position = pos, phoneme = "A", Parent = note };
-            part.phonemes.Add(phoneme);
-            phoneme.Validate(new ValidateOptions(), project, track, part, note);
-            if (phoneme.Error) {
-                throw new Exception($"phoneme failed to validate: {phoneme.ErrorException}");
-            }
-            part.renderPhrases.AddRange(RenderPhrase.FromPart(project, track, part));
+            OpenUtau.Core.Execution.AppSession.Current.WorkGraph.PublishRenderPhrases(
+                part.Id, System.Collections.Immutable.ImmutableArray.CreateRange(TestPhrases.Build(project, track, part)));
         }
 
         /// <summary>
@@ -192,6 +188,8 @@ namespace OpenUtau.Core.DawIntegration {
             // engine informational fields a plugin GUI shows next to the track name.
             Assert.Collection(plugin.Tracks,
                 track => {
+                    // v1.3: the stable id a plugin binds to.
+                    Assert.Equal(DawTrackIds.Of(project.tracks[0]), track.Id);
                     Assert.Equal("Lead", track.Name);
                     Assert.Equal(-3d, track.Volume);
                     Assert.Equal(-20d, track.Pan);
@@ -200,6 +198,7 @@ namespace OpenUtau.Core.DawIntegration {
                     Assert.Equal("DIFFSINGER", track.Engine);
                 },
                 track => {
+                    Assert.Equal(DawTrackIds.Of(project.tracks[1]), track.Id);
                     Assert.Equal("Harmony", track.Name);
                     Assert.Equal(0d, track.Volume);
                     Assert.Equal(15d, track.Pan);
@@ -212,11 +211,13 @@ namespace OpenUtau.Core.DawIntegration {
             Assert.Collection(plugin.Layout,
                 part => {
                     Assert.Equal(0, part.TrackNo);
+                    Assert.Equal(DawTrackIds.Of(project.tracks[0]), part.TrackId);
                     Assert.Equal(0d, part.StartMs, 3);
                     Assert.Equal(500d, part.EndMs, 3);
                 },
                 part => {
                     Assert.Equal(1, part.TrackNo);
+                    Assert.Equal(DawTrackIds.Of(project.tracks[1]), part.TrackId);
                     Assert.Equal(500d, part.StartMs, 3);
                     Assert.Equal(1500d, part.EndMs, 3);
                 });
@@ -255,6 +256,46 @@ namespace OpenUtau.Core.DawIntegration {
 
             Assert.Equal(DawConnectionState.Disconnected, openutau.State);
             Assert.False(openutau.IsConnected);
+        }
+
+        [Fact]
+        public async Task AReorderKeepsIdsAndPartTrackIdsAligned() {
+            var openutau = NewManager();
+            await openutau.ConnectAsync(plugin.Advertisement);
+            string leadId = DawTrackIds.Of(project.tracks[0]);
+            string harmonyId = DawTrackIds.Of(project.tracks[1]);
+            var leadPart = project.parts[0];
+            var harmonyPart = project.parts[1];
+
+            // Move "Harmony" above "Lead", undo it, and redo it: ids follow the tracks, and
+            // every part's trackId names the track it sits on, whatever its trackNo is now.
+            var move = new MoveTrackCommand(project, project.tracks[1], up: true);
+            (Doc.ProjectDoc before, Doc.ProjectDoc after) moveStep = default;
+            foreach (var step in new Action[] {
+                () => moveStep = OpenUtau.Test.Core.TestCommandRunner.Apply(project, move),
+                () => OpenUtau.Test.Core.TestCommandRunner.Revert(project, moveStep),
+                () => OpenUtau.Test.Core.TestCommandRunner.Apply(project, move),
+            }) {
+                step();
+                int tracksBefore = plugin.Received.Count(k => k == DawMessageKind.UpdateTracks);
+                int layoutsBefore = plugin.Received.Count(k => k == DawMessageKind.UpdatePartLayout);
+                await openutau.SyncAsync(DawSyncKind.Tracks);
+                await openutau.SyncAsync(DawSyncKind.PartLayout);
+                await plugin.WaitForCountAsync(DawMessageKind.UpdateTracks, tracksBefore + 1);
+                await plugin.WaitForCountAsync(DawMessageKind.UpdatePartLayout, layoutsBefore + 1);
+
+                Assert.Equal(project.tracks.Select(DawTrackIds.Of), plugin.Tracks.Select(t => t.Id));
+                Assert.Equal(project.tracks.Select(t => t.TrackName), plugin.Tracks.Select(t => t.Name));
+                Assert.All(plugin.Layout, part => Assert.Equal(DawTrackIds.Of(project.tracks[part.TrackNo]), part.TrackId));
+                // Pinned to the ids taken before any move, not recomputed from the project:
+                // each part keeps naming the track it was created on.
+                var leadEntry = Assert.Single(plugin.Layout, part => part.TrackNo == leadPart.trackNo);
+                Assert.Equal(leadId, leadEntry.TrackId);
+                var harmonyEntry = Assert.Single(plugin.Layout, part => part.TrackNo == harmonyPart.trackNo);
+                Assert.Equal(harmonyId, harmonyEntry.TrackId);
+                Assert.NotEqual(leadPart.trackNo, harmonyPart.trackNo);
+            }
+            Assert.Equal(new[] { harmonyId, leadId }, plugin.Tracks.Select(t => t.Id));
         }
 
         [Fact]
@@ -493,17 +534,17 @@ namespace OpenUtau.Core.DawIntegration {
         }
 
         /// <summary>
-        /// A wave part with no file cannot be made relative to the project, so the USTX, the
-        /// first stream sent, fails to serialize while every other stream still builds.
+        /// Only the USTX, the first stream sent, holds the project's expressions, so one it can't write fails that
+        /// stream while every other still builds.
         /// </summary>
         private void BreakUstx() {
-            project.parts.Add(new UWavePart { trackNo = 0 });
+            project.expressions["broken"] = null!;
         }
 
         /// <summary>File > New as <c>MainWindowViewModel.NewProject</c> does it when there is no default template.</summary>
         private void NewProject(DawManager openutau) {
             project = Format.Ustx.Create();
-            openutau.OnNext(new LoadProjectNotification(project), false);
+            openutau.OnNext(new LoadProjectNotification(Doc.MutableProjectBridge.FromMutable(project)), false);
         }
 
         /// <summary>A save as <c>DocManager</c> runs it, without writing the file: the path is set before subscribers hear of it.</summary>

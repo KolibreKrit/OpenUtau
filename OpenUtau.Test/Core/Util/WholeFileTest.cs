@@ -30,19 +30,12 @@ namespace OpenUtau.Core.Util {
             }
         }
 
-        static byte[] Utf8(string text) {
-            var preamble = Encoding.UTF8.GetPreamble();
-            var body = Encoding.UTF8.GetBytes(text);
-            var bytes = new byte[preamble.Length + body.Length];
-            preamble.CopyTo(bytes, 0);
-            body.CopyTo(bytes, preamble.Length);
-            return bytes;
-        }
+        static byte[] Utf8(string text) => new UTF8Encoding(false).GetBytes(text);
 
         string[] Files() => Directory.GetFileSystemEntries(directory);
 
         [Fact]
-        public void WritesUtf8WithAByteOrderMarkAsFileWriteAllTextDoes() {
+        public void WritesUtf8WithoutAByteOrderMark() {
             WholeFile.Write(path, "name: ソング\n");
 
             Assert.Equal(Utf8("name: ソング\n"), File.ReadAllBytes(path));

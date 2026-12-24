@@ -1,12 +1,24 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
 using OpenUtau.App.Embedding;
+using OpenUtau.Core;
+using OpenUtau.Core.Doc;
+using OpenUtau.Core.Execution;
 using OpenUtau.Core.Ustx;
+using OpenUtau.Core.WorkGraph;
 using Xunit;
 
 namespace OpenUtau.Test.App {
-    public class EmbeddedNotesTest {
+    [Collection(RenderSingletonCollection.Name)]
+    public class EmbeddedNotesTest : IDisposable {
+        static WorkGraphEngine WorkGraph => AppSession.Current.WorkGraph;
+
+        public void Dispose() => WorkGraph.ClearAll();
+
         static UNote Note(int position, int duration, int tone, string lyric) {
             var note = UNote.Create();
             note.position = position;
@@ -16,8 +28,23 @@ namespace OpenUtau.Test.App {
             return note;
         }
 
-        static UPhoneme Phoneme(UNote parent, int position, string raw, string sung = null) =>
-            new UPhoneme { Parent = parent, rawPosition = position, position = position, rawPhoneme = raw, phoneme = sung ?? raw };
+        // OpenUtau gives a word's phonemes to its first note.
+        static PhonemeDoc Phoneme(UNote word, int position, string raw, string sung = null, int index = 0, int? rawPosition = null) =>
+            new PhonemeDoc(word.Id, 0, index, sung ?? raw, sung ?? raw, position, 0, 0, 0, 0, 0, 0, 0, false, null,
+                RawPosition: rawPosition ?? position, RawPhoneme: raw);
+
+        static ProjectDoc Doc(UProject project) => MutableProjectBridge.FromMutable(project);
+
+        // The project, with these as the phonemes its parts sing.
+        static ProjectDoc Sung(UProject project, params (UVoicePart part, PhonemeDoc[] phonemes)[] sung) {
+            foreach (var part in project.parts.OfType<UVoicePart>()) {
+                WorkGraph.GetOrCreatePartState(part.Id);
+            }
+            foreach (var (part, phonemes) in sung) {
+                WorkGraph.PublishLivePhonemes(part.Id, new LivePhonemeSnapshot(part.Id, phonemes.ToImmutableArray()));
+            }
+            return Doc(project);
+        }
 
         static UVoicePart Part(UProject project, int trackNo, int position, int duration, params UNote[] notes) {
             var part = new UVoicePart { trackNo = trackNo, position = position, duration = duration };
@@ -42,11 +69,8 @@ namespace OpenUtau.Test.App {
             var project = Project("Lead");
             var word = Note(480, 240, 60, "sing");
             var part = Part(project, 0, 960, 1920, word);
-            var phoneme = Phoneme(word, 470, "s");
-            phoneme.index = 2;
-            phoneme.position = 450;
-            part.phonemes.Add(phoneme);
-            using var read = JsonDocument.Parse(EmbeddedNotes.PhonemesJson(project));
+            var sung = Sung(project, (part, new[] { Phoneme(word, 450, "s", index: 2, rawPosition: 470) }));
+            using var read = JsonDocument.Parse(EmbeddedNotes.PhonemesJson(sung));
             var track = read.RootElement.GetProperty("tracks")[0];
             var given = track.GetProperty("notes")[0].GetProperty("phonemes")[0];
             Assert.Equal(1410, given.GetProperty("tick").GetInt32());
@@ -61,10 +85,9 @@ namespace OpenUtau.Test.App {
             var project = Project("Lead");
             var la = Note(0, 480, 60, "la");
             var plus = Note(480, 480, 62, "+");
-            plus.Extends = la;
             Part(project, 0, 480, 960, la, plus);
             Part(project, 0, 720, 240, Note(0, 120, 64, "oh"));
-            using var read = JsonDocument.Parse(EmbeddedNotes.PhonemesJson(project));
+            using var read = JsonDocument.Parse(EmbeddedNotes.PhonemesJson(Doc(project)));
             var notes = read.RootElement.GetProperty("tracks")[0].GetProperty("notes").EnumerateArray()
                 .Select(note => (note.GetProperty("tick").GetInt32(), note.GetProperty("word").GetInt32()));
             Assert.Equal(new[] { (480, 480), (720, 720), (960, 480) }, notes);
@@ -76,21 +99,22 @@ namespace OpenUtau.Test.App {
             var first = Part(project, 0, 960, 960);
             var second = Part(project, 0, 3840, 1920);
             var other = Part(project, 1, 0, 9600);
+            Guid? At(int trackNo, int tick) => EmbeddedNotes.PartAt(Doc(project), trackNo, tick)?.Id;
 
-            Assert.Same(second, EmbeddedNotes.PartAt(project, 0, 4000));
-            Assert.Same(first, EmbeddedNotes.PartAt(project, 0, 960));
+            Assert.Equal(second.Id, At(0, 4000));
+            Assert.Equal(first.Id, At(0, 960));
             // Between parts, and past the last, the part that ended last before the tick.
-            Assert.Same(first, EmbeddedNotes.PartAt(project, 0, 2500));
-            Assert.Same(second, EmbeddedNotes.PartAt(project, 0, 20000));
+            Assert.Equal(first.Id, At(0, 2500));
+            Assert.Equal(second.Id, At(0, 20000));
             // Before every part, the first.
-            Assert.Same(first, EmbeddedNotes.PartAt(project, 0, 100));
-            Assert.Same(other, EmbeddedNotes.PartAt(project, 1, 4000));
-            Assert.Null(EmbeddedNotes.PartAt(project, 2, 0));
+            Assert.Equal(first.Id, At(0, 100));
+            Assert.Equal(other.Id, At(1, 4000));
+            Assert.Null(At(2, 0));
 
             // Where parts overlap, the first in the project, as OpenUtau's playback picks, even if it starts earlier.
             var overlapping = Part(project, 0, 4800, 1920);
-            Assert.Same(second, EmbeddedNotes.PartAt(project, 0, 5000));
-            Assert.Same(overlapping, EmbeddedNotes.PartAt(project, 0, 6000));
+            Assert.Equal(second.Id, At(0, 5000));
+            Assert.Equal(overlapping.Id, At(0, 6000));
         }
 
         [Fact]
@@ -105,22 +129,24 @@ namespace OpenUtau.Test.App {
             Part(project, 1, 3840, 1920, Note(480, 480, 60, "other"));
 
             // 999 names no note; 4800 is d and comes first; 480 is b, in the other part, so it's left out.
-            var found = EmbeddedNotes.FindNotes(project, 0, new[] { 999, 4800, 480, 4320 });
+            var found = EmbeddedNotes.FindNotes(Doc(project), 0, new[] { 999, 4800, 480, 4320 });
             Assert.NotNull(found);
-            Assert.Same(second, found.Value.part);
-            Assert.Equal(new[] { c, d }, found.Value.notes);
+            Assert.Equal(second.Id, found.Value.part.Id);
+            Assert.Equal(new[] { c.Id, d.Id }, found.Value.notes.Select(n => n.Id));
 
-            Assert.Null(EmbeddedNotes.FindNotes(project, 0, new[] { 1, 2 }));
-            Assert.Null(EmbeddedNotes.FindNotes(project, 0, new int[0]));
-            Assert.Null(EmbeddedNotes.FindNotes(project, 5, new[] { 0 }));
+            Assert.Null(EmbeddedNotes.FindNotes(Doc(project), 0, new[] { 1, 2 }));
+            Assert.Null(EmbeddedNotes.FindNotes(Doc(project), 0, new int[0]));
+            Assert.Null(EmbeddedNotes.FindNotes(Doc(project), 5, new[] { 0 }));
         }
 
         // OpenUtau's top tone, ViewConstants.MaxTone, which tests can't see.
         const int maxTone = 12 * 11;
 
+        static NoteDoc[] Docs(params UNote[] notes) => notes.Select(MutableProjectBridge.FromMutable).ToArray();
+
         [Fact]
         public void PlacementPutsNotesAQuarterAcrossWithPitchesCentred() {
-            var notes = new[] { Note(1920, 240, 60, "a"), Note(2160, 240, 64, "b") };
+            var notes = Docs( Note(1920, 240, 60, "a"), Note(2160, 240, 64, "b"));
             var (tickOffset, trackOffset) = EmbeddedNotes.Placement(notes, 1920, 20, 100000, 1000);
             Assert.Equal(1920 - 480, tickOffset);
             // Tones 60 to 64 have their middle at 62, row MaxTone - 63 from the top, centred in 20 rows.
@@ -129,15 +155,15 @@ namespace OpenUtau.Test.App {
 
         [Fact]
         public void PlacementPutsWideNotesNearTheLeftAndStaysInRange() {
-            var wide = new[] { Note(1920, 1500, 60, "a") };
+            var wide = Docs( Note(1920, 1500, 60, "a"));
             Assert.Equal(1920 - 96, EmbeddedNotes.Placement(wide, 1920, 20, 100000, 1000).tickOffset);
 
-            var early = new[] { Note(100, 240, 127, "a") };
+            var early = Docs( Note(100, 240, 127, "a"));
             var (tickOffset, trackOffset) = EmbeddedNotes.Placement(early, 1920, 20, 100000, 1000);
             Assert.Equal(0, tickOffset);
             Assert.Equal(0, trackOffset);
 
-            var late = new[] { Note(9000, 240, 0, "a") };
+            var late = Docs( Note(9000, 240, 0, "a"));
             (tickOffset, trackOffset) = EmbeddedNotes.Placement(late, 1920, 20, 5000, 100);
             Assert.Equal(5000, tickOffset);
             Assert.Equal(100, trackOffset);
@@ -150,21 +176,21 @@ namespace OpenUtau.Test.App {
             var plus = Note(480, 480, 62, "+");
             var a = Note(960, 480, 64, "a");
             var removed = Note(1440, 480, 64, "gone");
-            plus.Extends = sing;
             var part = Part(project, 0, 0, 1920, sing, plus, a);
-            // OpenUtau gives a word's phonemes to its first note.
-            part.phonemes.Add(Phoneme(sing, -60, "s"));
-            part.phonemes.Add(Phoneme(sing, 0, "ih"));
-            part.phonemes.Add(Phoneme(sing, 600, "ng"));
-            part.phonemes.Add(Phoneme(a, 960, "a"));
-            // Left from before the note was removed, while phonemes are pending.
-            part.phonemes.Add(Phoneme(removed, 1440, "g"));
+            var phonemes = new[] {
+                Phoneme(sing, -60, "s"),
+                Phoneme(sing, 0, "ih"),
+                Phoneme(sing, 600, "ng"),
+                Phoneme(a, 960, "a"),
+                // Left from before the note was removed, while phonemes are pending.
+                Phoneme(removed, 1440, "g"),
+            };
 
-            var byNote = EmbeddedNotes.PhonemesByNote(part);
-            Assert.Equal(new[] { "s", "ih" }, byNote[sing].Select(p => p.phoneme));
-            Assert.Equal(new[] { "ng" }, byNote[plus].Select(p => p.phoneme));
-            Assert.Equal(new[] { "a" }, byNote[a].Select(p => p.phoneme));
-            Assert.Equal(3, byNote.Count);
+            var doc = Doc(project);
+            var voice = EmbeddedNotes.VoiceParts(doc, 0).Single();
+            var byNote = EmbeddedNotes.PhonemesByNote(voice, PartNoteLayout.Build(voice, doc.TimeAxis, null), phonemes);
+            Assert.Equal(new[] { "s ih", "ng", "a" }, byNote.Select(sung => string.Join(" ", sung.Select(p => p.Phoneme.Phoneme))));
+            Assert.Equal(new[] { sing.Id, a.Id }, new[] { byNote[1][0].First.Id, byNote[2][0].First.Id });
         }
 
         [Fact]
@@ -172,17 +198,15 @@ namespace OpenUtau.Test.App {
             var project = Project("Lead", "Backing");
             var ka = Note(0, 480, 60, "か");
             var plus = Note(480, 480, 62, "+");
-            plus.Extends = ka;
             var part = Part(project, 0, 1920, 1920, ka, plus);
-            part.phonemes.Add(Phoneme(ka, -30, "k"));
-            // The user typed "ah" over the phonemizer's "a".
-            part.phonemes.Add(Phoneme(ka, 0, "a", "ah"));
             // Notes come by start across parts, even when parts are out of order in the project.
             var earlier = Part(project, 0, 0, 960, Note(0, 480, 55, "la"));
             project.parts.Remove(earlier);
             project.parts.Add(earlier);
 
-            var bytes = EmbeddedNotes.PhonemesJson(project);
+            // The user typed "ah" over the phonemizer's "a".
+            var bytes = EmbeddedNotes.PhonemesJson(Sung(project,
+                (part, new[] { Phoneme(ka, -30, "k"), Phoneme(ka, 0, "a", "ah", index: 1) })));
             // Lyrics stay readable in the UTF-8 rather than escaped.
             Assert.Contains("\"lyric\":\"か\"", Encoding.UTF8.GetString(bytes));
             using var json = JsonDocument.Parse(bytes);
@@ -209,6 +233,14 @@ namespace OpenUtau.Test.App {
             Assert.Equal(0, notes[2].GetProperty("phonemes").GetArrayLength());
             Assert.Equal("Backing", tracks[1].GetProperty("name").GetString());
             Assert.Equal(0, tracks[1].GetProperty("notes").GetArrayLength());
+        }
+
+        [Fact]
+        public void ATrackIsPendingUntilOpenUtauHasAskedForItsPhonemes() {
+            var project = Project("Lead");
+            Part(project, 0, 0, 1920, Note(0, 480, 60, "la"));
+            using var json = JsonDocument.Parse(EmbeddedNotes.PhonemesJson(Doc(project)));
+            Assert.True(json.RootElement.GetProperty("pending").GetBoolean());
         }
 
         [Fact]

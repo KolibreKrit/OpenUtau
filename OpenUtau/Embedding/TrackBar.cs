@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Linq;
 using Avalonia;
 using Avalonia.Controls;
@@ -12,6 +13,7 @@ using OpenUtau.App.Controls;
 using OpenUtau.App.ViewModels;
 using OpenUtau.App.Views;
 using OpenUtau.Core;
+using OpenUtau.Core.Doc;
 using OpenUtau.Core.Ustx;
 using OpenUtau.Core.Util;
 using ReactiveUI;
@@ -27,7 +29,7 @@ namespace OpenUtau.App.Embedding {
         readonly Action<int> showTrack;
         readonly StackPanel tabs = new() { Orientation = Orientation.Horizontal, Spacing = 2, Margin = new Thickness(4, 2) };
         // The part the piano roll shows, whose track's tab is the shown one.
-        UPart? shownPart;
+        Guid? shownPart;
         readonly Button addSinger = new() { Content = "Add singer…", Focusable = false, Margin = new Thickness(4, 0) };
         readonly Dictionary<int, Control> menuAnchors = new();
 
@@ -65,13 +67,19 @@ namespace OpenUtau.App.Embedding {
         public void OnNext(UCommand cmd, bool isUndo) {
             switch (cmd) {
                 case LoadPartNotification load:
-                    shownPart = load.part;
+                    shownPart = load.PartId;
                     break;
                 case LoadProjectNotification:
                     shownPart = null;
                     break;
                 case TrackCommand or PartCommand or SingersRefreshedNotification:
                     break;
+                case ValidateProjectNotification:
+                    // An edit without a command of its own, or its Undo. Most change no tab, and leave an open menu be.
+                    Dispatcher.UIThread.Post(() => {
+                        if (!Shown().SequenceEqual(Tabs)) Refresh();
+                    });
+                    return;
                 default:
                     return;
             }
@@ -79,26 +87,31 @@ namespace OpenUtau.App.Embedding {
             Dispatcher.UIThread.Post(Refresh);
         }
 
-        void Refresh() {
-            var project = DocManager.Inst.Project;
-            Tabs = project.tracks
+        TrackTab[] Shown() {
+            var project = DocManager.Inst.ProjectDoc;
+            var part = shownPart is Guid id && project.TryGetPart(id, out var found) ? found : null;
+            return project.Tracks
                 .Where(track => Sings(project, track))
-                .Select(track => new TrackTab(track, shownPart != null && shownPart.trackNo == track.TrackNo))
+                .Select(track => new TrackTab(track, part?.TrackNo == track.TrackNo))
                 .ToArray();
+        }
+
+        void Refresh() {
+            Tabs = Shown();
             menuAnchors.Clear();
             tabs.Children.Clear();
             foreach (var tab in Tabs) {
                 tabs.Children.Add(View(tab));
             }
-            addSinger.IsEnabled = project.tracks.Count < 16;
+            addSinger.IsEnabled = DocManager.Inst.ProjectDoc.Tracks.Length < 16;
             ToolTip.SetTip(addSinger, addSinger.IsEnabled ? "Add an empty singer" : "All 16 output pairs are in use");
             tabs.Children.Add(addSinger);
         }
 
         // A track holding only audio has no notes to show, and its singer sings nothing.
-        static bool Sings(UProject project, UTrack track) {
-            var parts = project.parts.Where(part => part.trackNo == track.TrackNo).ToList();
-            return parts.Count == 0 || parts.Any(part => part is UVoicePart);
+        static bool Sings(ProjectDoc project, TrackDoc track) {
+            var parts = project.Parts.Where(part => part.TrackNo == track.TrackNo).ToList();
+            return parts.Count == 0 || parts.Any(part => part is VoicePartDoc);
         }
 
         Control View(TrackTab tab) {
@@ -145,27 +158,25 @@ namespace OpenUtau.App.Embedding {
         }
 
         void AddSinger(USinger singer) {
-            var project = DocManager.Inst.Project;
-            if (!singer.Found || project.tracks.Count >= 16) return;
+            var project = DocManager.Inst.ProjectDoc;
+            if (!singer.Found || project.Tracks.Length >= 16) return;
             var name = singer.LocalizedName;
             var named = name;
-            for (int number = 2; project.tracks.Any(track => track.TrackName == named); ++number) named = $"{name} {number}";
-            var track = new UTrack(project) {
-                TrackNo = project.tracks.Count,
-                TrackName = named,
-                Singer = singer,
-                Phonemizer = SingerManager.PhonemizerFor(singer)?.Create() ?? new DefaultPhonemizer(),
-                RendererSettings = new URenderSettings { renderer = Core.Render.Renderers.GetDefaultRenderer(singer.SingerType) },
+            for (int number = 2; project.Tracks.Any(track => track.TrackName == named); ++number) named = $"{name} {number}";
+            var track = TrackDoc.CreateDefault(project, project.Tracks.Length, named);
+            track = track with {
+                SingerId = singer.Id,
+                PhonemizerName = SingerManager.PhonemizerFor(singer)?.Id ?? track.PhonemizerName,
+                RendererSettings = new RenderSettingsDoc(Core.Render.Renderers.GetDefaultRenderer(singer.SingerType), null, null),
             };
-            var meter = project.timeSignatures[0];
-            var part = new UVoicePart {
-                trackNo = track.TrackNo, position = 0, name = named,
-                Duration = project.resolution * meter.beatPerBar * 16 / meter.beatUnit,
-            };
+            var meter = project.TimeAxis.TimeSignatures[0];
+            var part = new VoicePartDoc(Guid.NewGuid(), named, string.Empty, track.TrackNo, 0,
+                project.Resolution * meter.BeatPerBar * 16 / meter.BeatUnit,
+                ImmutableArray<NoteDoc>.Empty, ImmutableArray<CurveDoc>.Empty, ImmutableArray<MaskedCurveDoc>.Empty);
             DocManager.Inst.StartUndoGroup("command.track.add");
             try {
-                DocManager.Inst.ExecuteCmd(new AddTrackCommand(project, track));
-                DocManager.Inst.ExecuteCmd(new AddPartCommand(project, part));
+                DocManager.Inst.ExecuteCmd(new AddTrackCommand(track));
+                DocManager.Inst.ExecuteCmd(new AddPartCommand(part));
             } finally {
                 DocManager.Inst.EndUndoGroup();
             }
@@ -288,25 +299,31 @@ namespace OpenUtau.App.Embedding {
     }
 
     /// <summary>A track's tab in the <see cref="TrackBar"/>.</summary>
-    public sealed class TrackTab {
-        readonly UTrack track;
+    public sealed record TrackTab {
+        readonly Guid id;
 
-        internal TrackTab(UTrack track, bool shown) {
-            this.track = track;
+        internal TrackTab(TrackDoc track, bool shown) {
+            id = track.Id;
+            TrackNo = track.TrackNo;
             Shown = shown;
+            var singer = EmbeddedNotes.InstalledSinger(track);
+            HasSinger = singer != null;
+            Text = $"{track.TrackName} · {singer?.LocalizedName ?? "No singer"}";
+            var renderer = Core.Render.Renderers.GetRendererName(track);
+            Renderer = string.IsNullOrEmpty(renderer) ? "None" : renderer;
         }
 
-        public int TrackNo => track.TrackNo;
-        public bool HasSinger => track.Singer != null && track.Singer.Found;
+        public int TrackNo { get; }
+        public bool HasSinger { get; }
         /// <summary>The track's name and its singer's, such as "Singer 1 · Kasane Teto EN".</summary>
-        public string Text => $"{track.TrackName} · {(HasSinger ? track.Singer!.LocalizedName : "No singer")}";
+        public string Text { get; }
         /// <summary>The renderer's name, or "None".</summary>
-        public string Renderer => string.IsNullOrEmpty(track.RendererSettings.renderer) ? "None" : track.RendererSettings.renderer;
+        public string Renderer { get; }
         /// <summary>Whether the piano roll shows a part of the track.</summary>
         public bool Shown { get; }
 
         /// <summary>A new track header model for the tab's menu, whose commands choose the singer, phonemizer and
         /// renderer as the track header does.</summary>
-        public TrackHeaderViewModel Menu() => new TrackHeaderViewModel(track);
+        public TrackHeaderViewModel Menu() => new TrackHeaderViewModel(id);
     }
 }
