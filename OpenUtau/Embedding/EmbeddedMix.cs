@@ -67,8 +67,13 @@ namespace OpenUtau.App.Embedding {
                     case SoloTrackNotification:
                         documentChanged = true;
                         break;
-                    case PartRenderedNotification:
                     case PhonemizedNotification:
+                        // OpenUtau starts a pass for them, as the one its edit started left the part out.
+                        if (Core.Util.Preferences.Default.PreRender && !DocManager.Inst.HasOpenUndoGroup) {
+                            renderFailed = false;
+                        }
+                        break;
+                    case PartRenderedNotification:
                     case WaveformReadyNotification:
                     case SaveProjectNotification:
                         break;

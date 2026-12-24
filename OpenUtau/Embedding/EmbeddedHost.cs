@@ -98,18 +98,6 @@ namespace OpenUtau.App.Embedding {
         static int untold;
         const int phonemesChanged = 0, projectEdited = 1;
 
-        /// <summary>OpenUtau renders the project ahead of playback when it loads and after each edit. A part
-        /// whose phonemes arrive after that render has started is left out of it, and OpenUtau's own playback
-        /// would render it on demand. The application plays the song instead, so OpenUtau renders again once
-        /// the phonemes arrive.</summary>
-        sealed class RenderWhenPhonemized : ICmdSubscriber {
-            public void OnNext(UCommand cmd, bool isUndo) {
-                if (cmd is PhonemizedNotification phonemized) {
-                    DocManager.Inst.ExecuteCmd(new PreRenderNotification(phonemized.PartId));
-                }
-            }
-        }
-
         /// <summary>Offers to remap a track's voice colors when OpenUtau asks, as the standalone OpenUtau's main window
         /// does: after a project opens, and after a track's singer changes in the track bar. Without it, a DiffSinger
         /// track that changes to a singer with other subbanks keeps its old color numbers, and sings in other colors.
@@ -250,7 +238,6 @@ namespace OpenUtau.App.Embedding {
                 pianoRoll = new PianoRoll(viewModel);
                 pianoRoll.InitializePianoRollWindowAsync();
                 pianoRoll.ViewModel.PlaybackViewModel = new PlaybackViewModel();
-                DocManager.Inst.AddSubscriber(new RenderWhenPhonemized());
                 DocManager.Inst.AddSubscriber(new RemapVoiceColors());
                 var bar = trackBar = new TrackBar(ShowTrack);
                 DockPanel.SetDock(bar, Dock.Top);
