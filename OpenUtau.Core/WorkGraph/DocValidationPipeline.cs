@@ -97,7 +97,9 @@ namespace OpenUtau.Core.WorkGraph {
             var state = workGraph.GetOrCreatePartState(part.Id);
 
             if (!options.SkipPhonemizer) {
-                var request = BuildPhonemizerRequest(doc, track, part, layout, singer);
+                // A singer that isn't installed still has its lyrics phonemized, so the notes keep showing and timing them.
+                var request = BuildPhonemizerRequest(doc, track, part, layout,
+                    singer ?? (string.IsNullOrEmpty(track.SingerId) ? null : USinger.CreateMissing(track.SingerId)));
                 state.NotesTimestamp = request.timestamp;
                 workGraph.SchedulePhonemize(request, OnPhonemizerResponse);
             }
