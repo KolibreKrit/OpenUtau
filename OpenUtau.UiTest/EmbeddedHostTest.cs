@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Diagnostics;
 using System.IO;
 using Avalonia.Media;
@@ -19,6 +21,8 @@ using OpenUtau.App.Controls;
 using OpenUtau.App.Embedding;
 using OpenUtau.App.ViewModels;
 using OpenUtau.Core;
+using OpenUtau.Core.Doc;
+using OpenUtau.Core.Execution;
 using OpenUtau.Core.Render;
 using OpenUtau.Core.Ustx;
 using Xunit;
@@ -29,6 +33,42 @@ namespace OpenUtau.UiTest {
     /// so these call the managed code behind them on a piano roll in a window of its own.
     /// </summary>
     public class EmbeddedHostTest {
+        /// <summary>The open project as it is now.</summary>
+        internal static ProjectDoc Current => DocManager.Inst.ProjectDoc;
+
+        /// <summary>What the open project now holds of a part it was opened with.</summary>
+        static VoicePartDoc Live(UVoicePart part) {
+            Assert.True(Current.TryGetVoicePart(part.Id, out var live));
+            return live!;
+        }
+
+        /// <summary>Opens a project as reading its file does.</summary>
+        internal static void OpenProject(UProject project) =>
+            DocManager.Inst.ExecuteCmd(new LoadProjectNotification(
+                ProjectDocReducers.NormalizeLoaded(MutableProjectBridge.FromMutable(project))));
+
+        /// <summary>Starts OpenUtau's core as the embedded host has it: without a main window, which would validate
+        /// edits on its frames, and without OpenUtau's own recovery files.</summary>
+        internal static void InitEmbedded() {
+            MainWindowTest.InitCore();
+            DocManager.Inst.RequestFrame = null;
+            DocManager.Inst.KeepsHistoryFiles = false;
+        }
+
+        // Makes the found singers of a project's tracks the installed ones with their IDs until disposed.
+        internal static IDisposable InstallSingers(UProject project) {
+            var singers = SingerManager.Inst.Singers;
+            var added = project.tracks.Select(track => track.Singer).OfType<USinger>().Where(singer => singer.Found).ToList();
+            foreach (var singer in added) singers[singer.Id] = singer;
+            return new Uninstall(added);
+        }
+
+        sealed record Uninstall(List<USinger> Singers) : IDisposable {
+            public void Dispose() {
+                foreach (var singer in Singers) SingerManager.Inst.Singers.Remove(singer.Id);
+            }
+        }
+
         // Track 0 has a short part at the start and a long part after a gap. Track 1 has a part of its own.
         // WithPianoRoll validates it once OpenUtau has started, so that phonemes are asked for.
         static UProject Project(out UVoicePart first, out UVoicePart second) {
@@ -37,24 +77,26 @@ namespace OpenUtau.UiTest {
             first = AddPart(project, 0, 0, 4);
             second = AddPart(project, 0, 19200, 160);
             AddPart(project, 1, 1920, 8);
-            project.AfterLoad();
             // Without a singer, OpenUtau phonemizes to nothing. Missing, a singer's lyrics are sung as they are.
             foreach (var track in project.tracks) {
-                track.Singer = USinger.CreateMissing("test");
+                track.singer = "test";
             }
             return project;
         }
 
         // A singer with no voicebank that has an oto for every lyric, so its notes become phrases to render.
         sealed class TestSinger : USinger {
-            public TestSinger() {
+            readonly string id;
+            public TestSinger(string id = "test", params string[] colors) {
+                this.id = id;
                 found = true;
                 loaded = true;
+                Subbanks = colors.Select(color => new USubbank(new Classic.Subbank { Color = color })).ToList();
             }
-            public override string Id => "test";
-            public override string Name => "test";
+            public override string Id => id;
+            public override string Name => id;
             public override USingerType SingerType => USingerType.Classic;
-            public override IList<USubbank> Subbanks { get; } = new List<USubbank>();
+            public override IList<USubbank> Subbanks { get; }
             public override bool TryGetOto(string phoneme, out UOto oto) {
                 oto = new UOto();
                 return true;
@@ -70,33 +112,34 @@ namespace OpenUtau.UiTest {
         sealed class SilentRenderer : IRenderer {
             public const string Name = "SILENT";
             public USingerType SingerType => USingerType.Classic;
-            public bool SupportsExpression(UExpressionDescriptor descriptor) => false;
+            public bool SupportsExpression(ExpressionDescriptorDoc descriptor) => false;
             public RenderResult Layout(RenderPhrase phrase) => new() {
                 leadingMs = phrase.leadingMs,
                 positionMs = phrase.positionMs,
                 estimatedLengthMs = phrase.leadingMs + phrase.durationMs,
             };
-            public Task<RenderResult> Render(RenderPhrase phrase, Progress progress, int trackNo,
+            public RenderResult Render(RenderPhrase phrase, Progress progress, int trackNo,
                     CancellationTokenSource cancellation, bool isPreRender = false,
                     RenderPhraseEvents? renderEvents = null) {
                 var result = Layout(phrase);
                 result.samples = new float[(int)(result.estimatedLengthMs * 44100 / 1000)];
-                return Task.FromResult(result);
+                return result;
             }
             public RenderPitchResult LoadRenderedPitch(RenderPhrase phrase) => new();
-            public UExpressionDescriptor[] GetSuggestedExpressions(USinger singer, URenderSettings renderSettings) =>
-                Array.Empty<UExpressionDescriptor>();
+            public ExpressionDescriptorDoc[] GetSuggestedExpressions(USinger singer, URenderSettings renderSettings) =>
+                Array.Empty<ExpressionDescriptorDoc>();
             public override string ToString() => Name;
         }
 
         // Gives each track the singer and renderer above, so OpenUtau renders the project's parts.
         static UProject Renderable(UProject project) {
+            // Renderers makes only OpenUtau's own renderers by name.
+            var renderers = (ConcurrentDictionary<string, IRenderer>)typeof(Renderers)
+                .GetField("rendererCache", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+            renderers[SilentRenderer.Name] = new SilentRenderer();
             foreach (var track in project.tracks) {
                 track.Singer = new TestSinger();
-                track.RendererSettings = new URenderSettings {
-                    renderer = SilentRenderer.Name,
-                    Renderer = new SilentRenderer(),
-                };
+                track.RendererSettings = new URenderSettings { renderer = SilentRenderer.Name };
             }
             return project;
         }
@@ -118,11 +161,9 @@ namespace OpenUtau.UiTest {
         // Afterwards the project is replaced by an empty one with no changes, as other tests expect.
         static void WithPianoRoll(UProject project, UVoicePart part, Action<PianoRoll> test,
                 Action<PianoRoll>? beforeShow = null) => HeadlessUi.Run(() => {
-            MainWindowTest.InitCore();
-            // Embedded OpenUtau has no main window, which would validate edits on its frames.
-            DocManager.Inst.RequestFrame = null;
-            project.ValidateFull();
-            DocManager.Inst.ExecuteCmd(new LoadProjectNotification(project));
+            InitEmbedded();
+            using var singers = InstallSingers(project);
+            OpenProject(project);
             // As in OpenUtau, the view model is built off the UI thread.
             var vm = System.Threading.Tasks.Task.Run(() => new PianoRollViewModel()).Result;
             var pianoRoll = new PianoRoll(vm);
@@ -130,14 +171,14 @@ namespace OpenUtau.UiTest {
             pianoRoll.ViewModel.PlaybackViewModel = new PlaybackViewModel();
             var window = new Window { Width = 1200, Height = 700, Content = pianoRoll };
             try {
-                DocManager.Inst.ExecuteCmd(new LoadPartNotification(part, project, part.position));
+                DocManager.Inst.ExecuteCmd(new LoadPartNotification(part.Id, part.position));
                 HeadlessUi.Flush();
                 beforeShow?.Invoke(pianoRoll);
                 window.Show();
                 HeadlessUi.Flush();
                 test(pianoRoll);
                 // Phonemes arriving after the project is replaced would belong to no project.
-                WaitForPhonemes(project);
+                WaitForPhonemes();
             } finally {
                 foreach (var visual in pianoRoll.GetVisualDescendants()) {
                     if (visual is ICmdSubscriber subscriber) {
@@ -155,7 +196,7 @@ namespace OpenUtau.UiTest {
                 if (vm.PlaybackViewModel != null) {
                     DocManager.Inst.RemoveSubscriber(vm.PlaybackViewModel);
                 }
-                DocManager.Inst.ExecuteCmd(new LoadProjectNotification(Core.Format.Ustx.Create()));
+                OpenProject(Core.Format.Ustx.Create());
                 HeadlessUi.Flush();
             }
         });
@@ -198,7 +239,7 @@ namespace OpenUtau.UiTest {
                 Assert.Equal(left, vm.TickOffset);
                 Assert.Empty(stage.RenderedFrame);
                 HeadlessUi.Flush();
-                Assert.Equal(project.timeAxis.MsPosToNonExactTickPos(600), vm.Part!.position + vm.TickOffset, 6);
+                Assert.Equal(Current.TimeAxis.MsPosToNonExactTickPos(600), vm.CurrentPartDoc!.Position + vm.TickOffset, 6);
                 stage.RequestFrame(plan, 4, roll);
                 stage.End();
                 double restored = vm.TickOffset;
@@ -213,7 +254,6 @@ namespace OpenUtau.UiTest {
         public void ShowcaseKeepsEveryFrameOnTheHostClock(string scrolling) {
             var project = Core.Format.Ustx.Create();
             var part = AddPart(project, 0, 0, 40);
-            project.AfterLoad();
             WithPianoRoll(project, part, roll => {
                 var vm = roll.ViewModel.NotesViewModel;
                 var prefs = OpenUtau.Core.Util.Preferences.Default;
@@ -229,10 +269,10 @@ namespace OpenUtau.UiTest {
                         double hostSeconds = frame / 120.0;
                         stage.Update(plan, hostSeconds);
                         double left = vm.TickOffset, width = vm.TickWidth;
-                        double expectedX = (project.timeAxis.MsPosToTickPos(hostSeconds * 1000) - part.position - left) * width;
+                        double expectedX = (Current.TimeAxis.MsPosToTickPos(hostSeconds * 1000) - part.position - left) * width;
                         Assert.InRange(Math.Abs(vm.PlayPosX - expectedX), 0, 1);
                         Assert.InRange(Math.Abs(Canvas.GetLeft(roll.FindControl<Control>("PlayPosLine")!) - expectedX), 0, 1);
-                        int coarseTick = project.timeAxis.MsPosToTickPos(Math.Max(0, Math.Floor(hostSeconds * 8) / 8 - 0.125) * 1000);
+                        int coarseTick = Current.TimeAxis.MsPosToTickPos(Math.Max(0, Math.Floor(hostSeconds * 8) / 8 - 0.125) * 1000);
                         DocManager.Inst.ExecuteCmd(new SetPlayPosTickNotification(coarseTick));
                         HeadlessUi.Flush();
                         Assert.Equal(left, vm.TickOffset);
@@ -258,7 +298,6 @@ namespace OpenUtau.UiTest {
         public void ShowcasePublishesNoIntermediatePlayheadWhileMovingTheCamera() {
             var project = Core.Format.Ustx.Create();
             var part = AddPart(project, 0, 0, 40);
-            project.AfterLoad();
             WithPianoRoll(project, part, roll => {
                 var vm = roll.ViewModel.NotesViewModel;
                 var stage = new EmbeddedShowcase(roll);
@@ -267,7 +306,7 @@ namespace OpenUtau.UiTest {
                 const string plan = "steer=1\tscroll=smooth\tbar=2\tswitches=0:1";
                 stage.Update(plan, 0);
                 double before = vm.PlayPosX;
-                double tick = project.timeAxis.MsPosToNonExactTickPos(2000);
+                double tick = Current.TimeAxis.MsPosToNonExactTickPos(2000);
                 vm.BeginHostFrame(tick);
                 vm.TickOffset += 480;
                 DocManager.Inst.ExecuteCmd(new SetPlayPosTickNotification(0));
@@ -463,7 +502,6 @@ namespace OpenUtau.UiTest {
             var project = Core.Format.Ustx.Create();
             var first = AddPart(project, 0, 0, 4);
             var next = AddPart(project, 0, 3840, 2);
-            project.AfterLoad();
             WithPianoRoll(project, first, roll => {
                 var stage = new EmbeddedShowcase(roll);
                 stage.Begin(true);
@@ -471,10 +509,10 @@ namespace OpenUtau.UiTest {
                 stage.Update(plan, 0.5);
                 double left = roll.ViewModel.NotesViewModel.TickOffset;
                 stage.Update(plan, 2.02);
-                Assert.Same(first, roll.ViewModel.NotesViewModel.Part);
+                Assert.Equal(first.Id, roll.ViewModel.NotesViewModel.PartId);
                 Assert.Equal(left, roll.ViewModel.NotesViewModel.TickOffset);
                 stage.Update(plan, 3.6);
-                Assert.Same(next, roll.ViewModel.NotesViewModel.Part);
+                Assert.Equal(next.Id, roll.ViewModel.NotesViewModel.PartId);
                 stage.End();
             });
         }
@@ -486,14 +524,13 @@ namespace OpenUtau.UiTest {
             var project = Core.Format.Ustx.Create();
             var first = AddPart(project, 0, 0, 2);
             var next = AddPart(project, 0, 1920, 2);
-            project.AfterLoad();
             WithPianoRoll(project, first, roll => {
                 var stage = new EmbeddedShowcase(roll);
                 stage.Begin(true);
                 stage.Update($"steer=1\tscroll={scrolling}\tbar=2\tswitches=0:1\tlines=1 0:0.5 0.5:1,1 2:2.5 2.5:3", 1.6);
-                Assert.Same(next, roll.ViewModel.NotesViewModel.Part);
+                Assert.Equal(next.Id, roll.ViewModel.NotesViewModel.PartId);
                 stage.End();
-                Assert.Same(first, roll.ViewModel.NotesViewModel.Part);
+                Assert.Equal(first.Id, roll.ViewModel.NotesViewModel.PartId);
             });
         }
 
@@ -510,7 +547,7 @@ namespace OpenUtau.UiTest {
                 stage.Update(plan, 0.7);
                 Assert.Equal(left, vm.TickOffset);
                 stage.Update(plan, 2.1);
-                Assert.Equal(1, vm.Part!.trackNo);
+                Assert.Equal(1, vm.CurrentPartDoc!.TrackNo);
                 Assert.InRange(vm.TickWidth * 960, 240, 321);
                 stage.End();
             });
@@ -525,13 +562,13 @@ namespace OpenUtau.UiTest {
                 const string plan = "steer=1\tscroll=phrases\tpitch=1\tbar=2\tshown=1\tmiddle=0.5\tswitches=0:1\tlines=1 0:0.5 0.5:1\twindow=0.25:3.25";
                 stage.Update(plan, 0.2);
                 var vm = roll.ViewModel.NotesViewModel;
-                var axis = project.timeAxis;
+                var axis = Current.TimeAxis;
                 double Seconds(double ticks) => axis.TickPosToMsPos(ticks) / 1000;
-                double offset = vm.Part!.position + vm.TickOffset;
+                double offset = vm.CurrentPartDoc!.Position + vm.TickOffset;
                 Assert.Equal(0.25, Seconds(offset), 3);
                 Assert.Equal(3.25, Seconds(offset + vm.ViewportTicks), 3);
                 stage.Update(plan, 0.7);
-                Assert.Equal(offset, vm.Part.position + vm.TickOffset, 3);
+                Assert.Equal(offset, vm.CurrentPartDoc.Position + vm.TickOffset, 3);
                 stage.End();
             });
         }
@@ -572,7 +609,7 @@ namespace OpenUtau.UiTest {
                 vm.SetHostViewport(0.7, 900);
                 vm.TrackOffset = 30;
                 stage.End();
-                Assert.Same(first, vm.Part);
+                Assert.Equal(first.Id, vm.PartId);
                 Assert.Equal(0.3, vm.TickWidth);
                 Assert.Equal(240, vm.TickOffset);
                 Assert.Equal(18, vm.TrackHeight);
@@ -580,28 +617,27 @@ namespace OpenUtau.UiTest {
             });
         }
 
+        // A note as the application names one it read.
+        static object Told(NoteDoc note) => new { position = note.Position, duration = note.Duration, tone = note.Tone, lyric = note.Lyric };
+
         [Fact]
         public void NoteBatchChangesTwoPartsAndOneUndoRestoresBoth() {
             var project = Project(out var first, out var second);
             WithPianoRoll(project, first, pianoRoll => {
-                var a = first.notes.First();
-                var b = second.notes.First();
-                var beforeA = a.lyric;
-                var beforeB = b.lyric;
-                object edit(UVoicePart part, UNote note, string lyric) => new {
-                    track = part.trackNo, group = EmbeddedNoteEdits.Id(part), offset = part.position,
-                    before = new[] { new { position = note.position, duration = note.duration, tone = note.tone, lyric = note.lyric } },
-                    after = new[] { new { position = note.position, duration = note.duration, tone = note.tone + 2, lyric } }
+                var a = Live(first).Notes[0];
+                var b = Live(second).Notes[0];
+                object edit(VoicePartDoc part, NoteDoc note, string lyric) => new {
+                    track = part.TrackNo, group = EmbeddedNoteEdits.Id(part), offset = part.Position,
+                    before = new[] { Told(note) },
+                    after = new[] { new { position = note.Position, duration = note.Duration, tone = note.Tone + 2, lyric } }
                 };
-                var request = JsonSerializer.Serialize(new[] { edit(first, a, "new first"), edit(second, b, "new second") });
-                Assert.Equal("ok", EmbeddedNoteEdits.Apply(project, request));
-                Assert.Equal("new first", first.notes.First().lyric);
-                Assert.Equal("new second", second.notes.First().lyric);
+                var request = JsonSerializer.Serialize(new[] { edit(Live(first), a, "new first"), edit(Live(second), b, "new second") });
+                Assert.Equal("ok", EmbeddedNoteEdits.Apply(Current, request));
+                Assert.Equal("new first", Live(first).Notes[0].Lyric);
+                Assert.Equal("new second", Live(second).Notes[0].Lyric);
                 DocManager.Inst.Undo();
-                Assert.Equal(beforeA, first.notes.First().lyric);
-                Assert.Equal(beforeB, second.notes.First().lyric);
-                Assert.Equal(a.tone, first.notes.First().tone);
-                Assert.Equal(b.tone, second.notes.First().tone);
+                Assert.Equal(a, Live(first).Notes[0]);
+                Assert.Equal(b, Live(second).Notes[0]);
             });
         }
 
@@ -609,19 +645,21 @@ namespace OpenUtau.UiTest {
         public void StaleSourcePartMoveRefusesTheWholeNoteBatch() {
             var project = Project(out var first, out var second);
             WithPianoRoll(project, first, pianoRoll => {
-                var a = first.notes.First();
-                var b = second.notes.First();
+                var a = Live(first).Notes[0];
+                var b = Live(second).Notes[0];
                 var request = JsonSerializer.Serialize(new[] { new {
-                    track = 0, group = EmbeddedNoteEdits.Id(first), offset = first.position,
-                    before = new[] { new { position = a.position, duration = a.duration, tone = a.tone, lyric = a.lyric } },
-                    after = new[] { new { position = a.position, duration = a.duration, tone = 72, lyric = "changed" } },
-                    source = new[] { new { group = EmbeddedNoteEdits.Id(second), offset = second.position,
-                        position = b.position, duration = b.duration, tone = b.tone, lyric = b.lyric } }
+                    track = 0, group = EmbeddedNoteEdits.Id(Live(first)), offset = first.position,
+                    before = new[] { Told(a) },
+                    after = new[] { new { position = a.Position, duration = a.Duration, tone = 72, lyric = "changed" } },
+                    source = new[] { new { group = EmbeddedNoteEdits.Id(Live(second)), offset = second.position,
+                        position = b.Position, duration = b.Duration, tone = b.Tone, lyric = b.Lyric } }
                 } });
-                second.position += 480;
-                Assert.Equal("changed", EmbeddedNoteEdits.Apply(project, request));
-                Assert.Same(a, first.notes.First());
-                Assert.NotEqual("changed", a.lyric);
+                DocManager.Inst.StartUndoGroup("test");
+                DocManager.Inst.ExecuteCmd(new MovePartCommand(second.Id, second.position + 480, second.trackNo));
+                DocManager.Inst.EndUndoGroup();
+                Assert.Equal("changed", EmbeddedNoteEdits.Apply(Current, request));
+                Assert.Equal(a, Live(first).Notes[0]);
+                Assert.NotEqual("changed", a.Lyric);
             });
         }
 
@@ -629,20 +667,20 @@ namespace OpenUtau.UiTest {
         public void TwoEditsCannotPutTheirNotesInTheSameEmptySpace() {
             var project = Project(out var first, out var second);
             WithPianoRoll(project, first, pianoRoll => {
-                var notes = first.notes.ToArray();
+                var notes = Live(first).Notes;
                 var edits = notes.Select(note => new {
-                    track = 0, group = EmbeddedNoteEdits.Id(first), offset = first.position,
-                    before = new[] { new { position = note.position, duration = note.duration, tone = note.tone, lyric = note.lyric } },
-                    after = new[] { new { position = 2400, duration = 480, tone = note.tone, lyric = note.lyric } }
+                    track = 0, group = EmbeddedNoteEdits.Id(Live(first)), offset = first.position,
+                    before = new[] { Told(note) },
+                    after = new[] { new { position = 2400, duration = 480, tone = note.Tone, lyric = note.Lyric } }
                 });
-                Assert.Equal("occupied", EmbeddedNoteEdits.Apply(project, JsonSerializer.Serialize(edits)));
-                Assert.Equal(notes, first.notes.ToArray());
+                Assert.Equal("occupied", EmbeddedNoteEdits.Apply(Current, JsonSerializer.Serialize(edits)));
+                Assert.Equal(notes, Live(first).Notes);
             });
         }
 
-        static string NoteEdit(UVoicePart part, IEnumerable<UNote> removed, params object[] after) => JsonSerializer.Serialize(new[] { new {
-            track = part.trackNo, group = EmbeddedNoteEdits.Id(part), offset = part.position,
-            before = removed.Select(n => new { position = n.position, duration = n.duration, tone = n.tone, lyric = n.lyric }),
+        static string NoteEdit(UVoicePart part, IEnumerable<NoteDoc> removed, params object[] after) => JsonSerializer.Serialize(new[] { new {
+            track = part.trackNo, group = EmbeddedNoteEdits.Id(Live(part)), offset = part.position,
+            before = removed.Select(Told),
             after
         } });
 
@@ -654,28 +692,30 @@ namespace OpenUtau.UiTest {
             note.phonemeOverrides.Add(new UPhonemeOverride { index = 0, phoneme = "kept" });
         }
 
-        static void AssertHasDetails(UNote note) {
-            Assert.Equal(new[] { (-40f, 0f), (0f, 12f), (10f, -7f) }, note.pitch.data.Select(p => (p.X, p.Y)));
-            Assert.Equal(55f, note.vibrato.length);
-            Assert.Equal(13, note.tuning);
-            var expression = Assert.Single(note.phonemeExpressions);
-            Assert.Equal(140f, expression.value);
-            Assert.NotNull(expression.descriptor);
-            Assert.Equal("kept", Assert.Single(note.phonemeOverrides).phoneme);
+        static void AssertHasDetails(NoteDoc note) {
+            Assert.Equal(new[] { (-40f, 0f), (0f, 12f), (10f, -7f) }, note.Pitch.Data.Select(p => (p.X, p.Y)));
+            Assert.Equal(55f, note.Vibrato.Length);
+            Assert.Equal(13, note.Tuning);
+            var expression = Assert.Single(note.PhonemeExpressions);
+            Assert.Equal((Core.Format.Ustx.VEL, 140f), (expression.Abbr, expression.Value));
+            Assert.Equal("kept", Assert.Single(note.PhonemeOverrides).Phoneme);
         }
+
+        static void AssertHasNewNotesPitch(NoteDoc note) =>
+            Assert.Equal(NoteDoc.CreateDefault(note.Tone, note.Position, note.Duration).Pitch.Data, note.Pitch.Data);
 
         [Fact]
         public void EmptiedPartTakesANewOrdinaryNote() {
             var project = Project(out var first, out _);
             WithPianoRoll(project, first, pianoRoll => {
-                Assert.Equal("ok", EmbeddedNoteEdits.Apply(project, NoteEdit(first, first.notes.ToArray())));
-                Assert.Empty(first.notes);
-                Assert.Equal("ok", EmbeddedNoteEdits.Apply(project, NoteEdit(first, Array.Empty<UNote>(),
+                Assert.Equal("ok", EmbeddedNoteEdits.Apply(Current, NoteEdit(first, Live(first).Notes)));
+                Assert.Empty(Live(first).Notes);
+                Assert.Equal("ok", EmbeddedNoteEdits.Apply(Current, NoteEdit(first, Array.Empty<NoteDoc>(),
                     new { position = 240, duration = 120, tone = 64, lyric = "new" })));
-                var made = Assert.Single(first.notes);
-                Assert.Equal(new[] { 240, 120, 64 }, new[] { made.position, made.duration, made.tone });
-                Assert.Equal(project.CreateNote().pitch.data.Select(p => (p.X, p.Y)), made.pitch.data.Select(p => (p.X, p.Y)));
-                project.ValidateFull();
+                var made = Assert.Single(Live(first).Notes);
+                Assert.Equal(new[] { 240, 120, 64 }, new[] { made.Position, made.Duration, made.Tone });
+                AssertHasNewNotesPitch(made);
+                DocManager.Inst.FlushValidation();
                 HeadlessUi.Flush();
             });
         }
@@ -683,43 +723,43 @@ namespace OpenUtau.UiTest {
         [Fact]
         public void NewNoteAskedToCopyNothingTakesNothingFromTheNoteBesideIt() {
             var project = Project(out var first, out _);
+            GiveDetails(project, first.notes.First());
             WithPianoRoll(project, first, pianoRoll => {
-                var kept = first.notes.First();
-                GiveDetails(project, kept);
+                var kept = Live(first).Notes[0];
                 var request = NoteEdit(first, new[] { kept },
-                    new { position = kept.position, duration = kept.duration, tone = kept.tone, lyric = kept.lyric, from = 0 },
+                    new { position = kept.Position, duration = kept.Duration, tone = kept.Tone, lyric = kept.Lyric, from = 0 },
                     new { position = 19000, duration = 120, tone = 64, lyric = "new", from = -1 });
-                Assert.Equal("ok", EmbeddedNoteEdits.Apply(project, request));
-                AssertHasDetails(first.notes.First());
-                var made = first.notes.Last();
-                Assert.Equal("new", made.lyric);
-                Assert.Equal(project.CreateNote().pitch.data.Select(p => (p.X, p.Y)), made.pitch.data.Select(p => (p.X, p.Y)));
-                Assert.Equal(0, made.tuning);
-                Assert.Empty(made.phonemeExpressions);
-                Assert.Empty(made.phonemeOverrides);
+                Assert.Equal("ok", EmbeddedNoteEdits.Apply(Current, request));
+                AssertHasDetails(Live(first).Notes[0]);
+                var made = Live(first).Notes[^1];
+                Assert.Equal("new", made.Lyric);
+                AssertHasNewNotesPitch(made);
+                Assert.Equal(0, made.Tuning);
+                Assert.Empty(made.PhonemeExpressions);
+                Assert.Empty(made.PhonemeOverrides);
             });
         }
 
         [Fact]
         public void ReadStateBringsBackARemovedNotesDetailsAtItsNewPlace() {
             var project = Project(out var first, out _);
+            GiveDetails(project, first.notes.First());
             WithPianoRoll(project, first, pianoRoll => {
-                var note = first.notes.First();
-                GiveDetails(project, note);
-                using var read = JsonDocument.Parse(EmbeddedNoteEdits.Snapshot(project, statesOf: 0));
+                var note = Live(first).Notes[0];
+                using var read = JsonDocument.Parse(EmbeddedNoteEdits.Snapshot(Current, statesOf: 0));
                 var state = read.RootElement.GetProperty("notes").EnumerateArray().First().GetProperty("state").GetString();
-                var position = note.position;
-                Assert.Equal("ok", EmbeddedNoteEdits.Apply(project, NoteEdit(first, new[] { note })));
-                Assert.Equal("ok", EmbeddedNoteEdits.Apply(project, NoteEdit(first, Array.Empty<UNote>(),
+                var position = note.Position;
+                Assert.Equal("ok", EmbeddedNoteEdits.Apply(Current, NoteEdit(first, new[] { note })));
+                Assert.Equal("ok", EmbeddedNoteEdits.Apply(Current, NoteEdit(first, Array.Empty<NoteDoc>(),
                     new { position = position + 1, duration = 100, tone = 70, lyric = "back", state })));
-                var back = first.notes.First();
-                Assert.Equal(new[] { position + 1, 100, 70 }, new[] { back.position, back.duration, back.tone });
-                Assert.Equal("back", back.lyric);
+                var back = Live(first).Notes[0];
+                Assert.Equal(new[] { position + 1, 100, 70 }, new[] { back.Position, back.Duration, back.Tone });
+                Assert.Equal("back", back.Lyric);
                 AssertHasDetails(back);
-                project.ValidateFull();
+                DocManager.Inst.FlushValidation();
                 HeadlessUi.Flush();
                 DocManager.Inst.Undo();
-                Assert.DoesNotContain(first.notes, n => n.lyric == "back");
+                Assert.DoesNotContain(Live(first).Notes, n => n.Lyric == "back");
             });
         }
 
@@ -739,26 +779,25 @@ namespace OpenUtau.UiTest {
         public void StateThatIsNoNoteRefusesTheBatch(string state) {
             var project = Project(out var first, out _);
             WithPianoRoll(project, first, pianoRoll => {
-                var notes = first.notes.ToArray();
-                Assert.Equal("bad-request", EmbeddedNoteEdits.Apply(project, NoteEdit(first, new[] { notes[0] },
+                var notes = Live(first).Notes;
+                Assert.Equal("bad-request", EmbeddedNoteEdits.Apply(Current, NoteEdit(first, new[] { notes[0] },
                     new { position = 19000, duration = 120, tone = 64, lyric = "new", state })));
-                Assert.Equal(notes, first.notes.ToArray());
+                Assert.Equal(notes, Live(first).Notes);
             });
         }
 
-        static UCurve PitchCurve(UProject project, UVoicePart part, int from, int to, int y) {
+        static void PitchCurve(UProject project, UVoicePart part, int from, int to, int y) {
             var curve = new UCurve(project.expressions[Core.Format.Ustx.PITD]);
             for (var x = from; x <= to; x += 5) {
                 curve.xs.Add(x);
                 curve.ys.Add(y);
             }
             part.curves.Add(curve);
-            return curve;
         }
 
         static (int x, int y)[] Samples(UVoicePart part, int from, int to) {
-            var curve = part.curves.FirstOrDefault(c => c.abbr == Core.Format.Ustx.PITD);
-            return Enumerable.Range(from, to - from + 1).Select(x => (x, curve?.Sample(x) ?? 0)).ToArray();
+            var curve = Live(part).FindCurve(Core.Format.Ustx.PITD);
+            return Enumerable.Range(from, to - from + 1).Select(x => (x, curve?.Sample(x, 0) ?? 0)).ToArray();
         }
 
         // The same points, each within a cent: a point the fork adds just outside a span holds the old curve's value in whole
@@ -769,30 +808,30 @@ namespace OpenUtau.UiTest {
         }
 
         static (int x, int y)[] Points(UVoicePart part) {
-            var curve = part.curves.FirstOrDefault(c => c.abbr == Core.Format.Ustx.PITD);
-            return curve == null ? Array.Empty<(int, int)>() : curve.xs.Zip(curve.ys).ToArray();
+            var curve = Live(part).FindCurve(Core.Format.Ustx.PITD);
+            return curve == null ? Array.Empty<(int, int)>() : curve.Xs.Zip(curve.Ys).ToArray();
         }
 
         [Fact]
         public void PitchSpanReplacesThePartsCurveThereAloneAndOneUndoBringsItBackWithTheNote() {
             var project = Project(out var first, out _);
+            PitchCurve(project, first, 0, 1915, 7);
             WithPianoRoll(project, first, pianoRoll => {
-                PitchCurve(project, first, 0, 1915, 7);
                 var was = Points(first);
-                var note = first.notes.ElementAt(1);
+                var note = Live(first).Notes[1];
                 var request = JsonSerializer.Serialize(new[] { new {
-                    track = 0, group = EmbeddedNoteEdits.Id(first), offset = first.position,
-                    before = new[] { new { position = note.position, duration = note.duration, tone = note.tone, lyric = note.lyric } },
-                    after = new[] { new { position = note.position, duration = note.duration, tone = note.tone + 2, lyric = note.lyric, from = 0 } },
+                    track = 0, group = EmbeddedNoteEdits.Id(Live(first)), offset = first.position,
+                    before = new[] { Told(note) },
+                    after = new[] { new { position = note.Position, duration = note.Duration, tone = note.Tone + 2, lyric = note.Lyric, from = 0 } },
                     pitch = new[] { new { from = 400, to = 600, xs = new[] { 400, 500, 600 }, ys = new[] { 100, 120, 140 } } }
                 } });
                 var sampled = Samples(first, 0, 2000);
-                Assert.Equal("ok", EmbeddedNoteEdits.Apply(project, request));
-                Assert.Equal(note.tone + 2, first.notes.ElementAt(1).tone);
+                Assert.Equal("ok", EmbeddedNoteEdits.Apply(Current, request));
+                Assert.Equal(note.Tone + 2, Live(first).Notes[1].Tone);
                 Assert.Equal(new[] { (400, 100), (500, 120), (600, 140) }, Points(first).Where(p => p.x >= 400 && p.x <= 600));
                 AssertNear(sampled.Where(p => p.x < 400 || p.x > 600), Samples(first, 0, 2000).Where(p => p.x < 400 || p.x > 600));
                 DocManager.Inst.Undo();
-                Assert.Equal(note.tone, first.notes.ElementAt(1).tone);
+                Assert.Equal(note, Live(first).Notes[1]);
                 Assert.Equal(was, Points(first));
             });
         }
@@ -806,16 +845,16 @@ namespace OpenUtau.UiTest {
         [InlineData(new int[0], new int[0])]
         public void PitchSpanLeavesTheCurveAsItSamplesOutsideTheSpanAndUndoGivesItsPointsBack(int[] xs, int[] ys) {
             var project = Project(out var first, out _);
+            if (xs.Length > 0) first.curves.Add(new UCurve(project.expressions[Core.Format.Ustx.PITD]) { xs = xs.ToList(), ys = ys.ToList() });
             WithPianoRoll(project, first, pianoRoll => {
-                if (xs.Length > 0) first.curves.Add(new UCurve(project.expressions[Core.Format.Ustx.PITD]) { xs = xs.ToList(), ys = ys.ToList() });
                 var was = Points(first);
                 var sampled = Samples(first, 0, 1200);
                 var request = JsonSerializer.Serialize(new[] { new {
-                    track = 0, group = EmbeddedNoteEdits.Id(first), offset = first.position,
+                    track = 0, group = EmbeddedNoteEdits.Id(Live(first)), offset = first.position,
                     before = Array.Empty<object>(), after = Array.Empty<object>(),
                     pitch = new[] { new { from = 400, to = 600, xs = new[] { 400, 600 }, ys = new[] { 200, 200 } } }
                 } });
-                Assert.Equal("ok", EmbeddedNoteEdits.Apply(project, request));
+                Assert.Equal("ok", EmbeddedNoteEdits.Apply(Current, request));
                 var now = Samples(first, 0, 1200);
                 Assert.All(now.Where(p => p.x >= 400 && p.x <= 600), p => Assert.Equal(200, p.y));
                 AssertNear(sampled.Where(p => p.x < 400 || p.x > 600), now.Where(p => p.x < 400 || p.x > 600));
@@ -829,21 +868,26 @@ namespace OpenUtau.UiTest {
         [InlineData(true)]
         public void PitchSpanKeepsAMarkedCurveTheHostsAndADrawnOneDrawnThroughUndo(bool drawn) {
             var project = Project(out var first, out _);
+            PitchCurve(project, first, 0, 1915, 7);
             WithPianoRoll(project, first, pianoRoll => {
-                var curve = PitchCurve(project, first, 0, 1915, 7);
-                EmbeddedNoteEdits.MarkPitch(project);
-                if (drawn) curve.ys[10] = 30;
+                DocManager.Inst.ApplyTransientDocEdit(EmbeddedNoteEdits.MarkPitch);
+                if (drawn) {
+                    DocManager.Inst.ApplyTransientDocEdit(doc => ProjectDocReducers.UpdateVoicePart(doc, first.Id, part => {
+                        var curve = part.FindCurve(Core.Format.Ustx.PITD)!;
+                        return part.WithCurve(new CurveDoc(curve.Abbr, curve.Xs, curve.Ys.SetItem(10, 30)));
+                    }));
+                }
                 var request = JsonSerializer.Serialize(new[] { new {
-                    track = 0, group = EmbeddedNoteEdits.Id(first), offset = first.position,
+                    track = 0, group = EmbeddedNoteEdits.Id(Live(first)), offset = first.position,
                     before = Array.Empty<object>(), after = Array.Empty<object>(),
                     pitch = new[] { new { from = 400, to = 600, xs = new[] { 400, 600 }, ys = new[] { 200, 200 } } }
                 } });
-                Assert.Equal("ok", EmbeddedNoteEdits.Apply(project, request));
-                Assert.Equal(drawn, Drawn(project, first));
+                Assert.Equal("ok", EmbeddedNoteEdits.Apply(Current, request));
+                Assert.Equal(drawn, Drawn(first));
                 DocManager.Inst.Undo();
-                Assert.Equal(drawn, Drawn(project, first));
+                Assert.Equal(drawn, Drawn(first));
                 DocManager.Inst.Redo();
-                Assert.Equal(drawn, Drawn(project, first));
+                Assert.Equal(drawn, Drawn(first));
             });
         }
 
@@ -852,26 +896,26 @@ namespace OpenUtau.UiTest {
             var project = Project(out var first, out _);
             WithPianoRoll(project, first, pianoRoll => {
                 string Span(int y) => JsonSerializer.Serialize(new[] { new {
-                    track = 0, group = EmbeddedNoteEdits.Id(first), offset = first.position,
+                    track = 0, group = EmbeddedNoteEdits.Id(Live(first)), offset = first.position,
                     before = Array.Empty<object>(), after = Array.Empty<object>(),
                     pitch = new[] { new { from = 400, to = 600, xs = new[] { 400, 600 }, ys = new[] { y, y } } }
                 } });
-                Assert.False(Drawn(project, first));
-                Assert.Equal("ok", EmbeddedNoteEdits.Apply(project, Span(200)));
-                Assert.False(Drawn(project, first));
-                Assert.Equal("ok", EmbeddedNoteEdits.Apply(project, Span(100)));
-                Assert.False(Drawn(project, first));
+                Assert.False(Drawn(first));
+                Assert.Equal("ok", EmbeddedNoteEdits.Apply(Current, Span(200)));
+                Assert.False(Drawn(first));
+                Assert.Equal("ok", EmbeddedNoteEdits.Apply(Current, Span(100)));
+                Assert.False(Drawn(first));
                 DocManager.Inst.Undo();
                 DocManager.Inst.Undo();
-                Assert.False(Drawn(project, first));
+                Assert.False(Drawn(first));
                 DocManager.Inst.Redo();
-                Assert.False(Drawn(project, first));
+                Assert.False(Drawn(first));
             });
         }
 
-        static bool Drawn(UProject project, UVoicePart part) {
-            using var read = JsonDocument.Parse(EmbeddedNoteEdits.Snapshot(project, statesOf: part.trackNo));
-            return read.RootElement.GetProperty("references").EnumerateArray().Single(r => r.GetProperty("group").GetString() == EmbeddedNoteEdits.Id(part))
+        static bool Drawn(UVoicePart part) {
+            using var read = JsonDocument.Parse(EmbeddedNoteEdits.Snapshot(Current, statesOf: part.trackNo));
+            return read.RootElement.GetProperty("references").EnumerateArray().Single(r => r.GetProperty("group").GetString() == EmbeddedNoteEdits.Id(Live(part)))
                 .GetProperty("pitch").GetProperty("drawn").GetBoolean();
         }
 
@@ -879,14 +923,14 @@ namespace OpenUtau.UiTest {
         public void PitchSpanAloneGivesAPartWithoutACurveOneWithinItsLimitsAndLeavesItsNotes() {
             var project = Project(out var first, out _);
             WithPianoRoll(project, first, pianoRoll => {
-                var notes = first.notes.ToArray();
+                var notes = Live(first).Notes;
                 var request = JsonSerializer.Serialize(new[] { new {
-                    track = 0, group = EmbeddedNoteEdits.Id(first), offset = first.position,
+                    track = 0, group = EmbeddedNoteEdits.Id(Live(first)), offset = first.position,
                     before = Array.Empty<object>(), after = Array.Empty<object>(),
                     pitch = new[] { new { from = 0, to = 10, xs = new[] { 0, 5, 10 }, ys = new[] { -5000, 30, 5000 } } }
                 } });
-                Assert.Equal("ok", EmbeddedNoteEdits.Apply(project, request));
-                Assert.Equal(notes, first.notes.ToArray());
+                Assert.Equal("ok", EmbeddedNoteEdits.Apply(Current, request));
+                Assert.Equal(notes, Live(first).Notes);
                 var limits = project.expressions[Core.Format.Ustx.PITD];
                 Assert.Equal(new[] { (0, (int)limits.min), (5, 30), (10, (int)limits.max) }, Points(first));
                 DocManager.Inst.Undo();
@@ -903,19 +947,19 @@ namespace OpenUtau.UiTest {
         [InlineData(600, 400, new int[0], new int[0])]
         public void PitchSpanThatIsNoSpanRefusesTheBatch(int from, int to, int[] xs, int[] ys) {
             var project = Project(out var first, out _);
+            PitchCurve(project, first, 0, 1915, 7);
             WithPianoRoll(project, first, pianoRoll => {
-                PitchCurve(project, first, 0, 1915, 7);
                 var was = Points(first);
-                var notes = first.notes.ToArray();
+                var notes = Live(first).Notes;
                 var note = notes[1];
                 var request = JsonSerializer.Serialize(new[] { new {
-                    track = 0, group = EmbeddedNoteEdits.Id(first), offset = first.position,
-                    before = new[] { new { position = note.position, duration = note.duration, tone = note.tone, lyric = note.lyric } },
-                    after = new[] { new { position = note.position, duration = note.duration, tone = note.tone + 2, lyric = note.lyric, from = 0 } },
+                    track = 0, group = EmbeddedNoteEdits.Id(Live(first)), offset = first.position,
+                    before = new[] { Told(note) },
+                    after = new[] { new { position = note.Position, duration = note.Duration, tone = note.Tone + 2, lyric = note.Lyric, from = 0 } },
                     pitch = new[] { new { from, to, xs, ys } }
                 } });
-                Assert.Equal("bad-request", EmbeddedNoteEdits.Apply(project, request));
-                Assert.Equal(notes, first.notes.ToArray());
+                Assert.Equal("bad-request", EmbeddedNoteEdits.Apply(Current, request));
+                Assert.Equal(notes, Live(first).Notes);
                 Assert.Equal(was, Points(first));
             });
         }
@@ -925,25 +969,26 @@ namespace OpenUtau.UiTest {
             HeadlessUi.Flush();
         }
 
-        internal static void WaitForPhonemes(UProject project) {
+        internal static void WaitForPhonemes() {
             var clock = Stopwatch.StartNew();
-            while (project.parts.OfType<UVoicePart>().Any(p => !p.PhonemesUpToDate)) {
+            DocManager.Inst.FlushValidation();
+            while (Current.Parts.OfType<VoicePartDoc>().Any(p => !AppSession.Current.WorkGraph.ArePhonemesUpToDate(p.Id))) {
                 Assert.True(clock.Elapsed < TimeSpan.FromSeconds(20), "Phonemes didn't arrive");
                 Thread.Sleep(10);
                 HeadlessUi.Flush();
             }
         }
 
-        static JsonElement Snapshot(UProject project) {
-            using var json = JsonDocument.Parse(EmbeddedMix.Snapshot(project, false).json);
+        static JsonElement Snapshot() {
+            using var json = JsonDocument.Parse(EmbeddedMix.Snapshot(Current, false).json);
             return json.RootElement.Clone();
         }
 
         // Reads snapshots, as the application gets them while OpenUtau renders, until no part is rendering or failed.
-        static JsonElement Rendered(UProject project) {
+        static JsonElement Rendered() {
             var clock = Stopwatch.StartNew();
             while (true) {
-                var snapshot = Snapshot(project);
+                var snapshot = Snapshot();
                 if (snapshot.GetProperty("rendering").GetInt32() == 0
                     && snapshot.GetProperty("failed").GetInt32() == 0) {
                     return snapshot;
@@ -955,21 +1000,24 @@ namespace OpenUtau.UiTest {
         }
 
         // Starts a render pass once the phonemes are in, as an edit does, and waits for every part to render.
-        static JsonElement RenderAll(UProject project) {
-            WaitForPhonemes(project);
+        static JsonElement RenderAll() {
+            WaitForPhonemes();
             DocManager.Inst.ExecuteCmd(new PreRenderNotification());
-            return Rendered(project);
+            return Rendered();
         }
 
         static void ChangeLyric(UVoicePart part, string lyric) {
             DocManager.Inst.StartUndoGroup("test");
-            DocManager.Inst.ExecuteCmd(new ChangeNoteLyricCommand(part, part.notes.ElementAt(0), lyric));
+            DocManager.Inst.ExecuteCmd(new ChangeNoteLyricCommand(part.Id, Live(part).Notes[0].Id, lyric));
             DocManager.Inst.EndUndoGroup();
             DocManager.Inst.FlushValidation();
         }
 
         // A part whose audio is current has no "outdated" at all.
         static void AssertCurrent(JsonElement part) => Assert.False(part.TryGetProperty("outdated", out _));
+
+        static void AssertSelected(IEnumerable<UNote> notes, NotesViewModel notesVm) =>
+            Assert.Equal(notes.Select(n => n.Id), notesVm.Selection.ResolveSelectedDocs().Select(n => n.Id));
 
         static void AssertShown(NotesViewModel notesVm, IEnumerable<UNote> notes) {
             foreach (var note in notes) {
@@ -989,16 +1037,16 @@ namespace OpenUtau.UiTest {
             WithPianoRoll(project, original, pianoRoll => {
                 var empty = Core.Format.Ustx.Create();
                 if (anotherPart) empty.parts.Add(new UVoicePart { trackNo = 0, Duration = 1920 });
-                DocManager.Inst.ExecuteCmd(new LoadProjectNotification(empty));
+                OpenProject(empty);
                 var part = new UVoicePart { trackNo = 0, position = 1920, Duration = 1920 };
                 DocManager.Inst.StartUndoGroup("test");
-                DocManager.Inst.ExecuteCmd(new AddPartCommand(empty, part));
+                DocManager.Inst.ExecuteCmd(new AddPartCommand(MutableProjectBridge.FromMutable(part)));
                 DocManager.Inst.EndUndoGroup();
-                DocManager.Inst.ExecuteCmd(new LoadPartNotification(part, empty, 0));
+                DocManager.Inst.ExecuteCmd(new LoadPartNotification(part.Id, 0));
                 DocManager.Inst.Undo();
                 HeadlessUi.Flush();
-                Assert.Equal(anotherPart ? 1 : 0, empty.parts.Count);
-                Assert.Null(pianoRoll.ViewModel.NotesViewModel.Part);
+                Assert.Equal(anotherPart ? 1 : 0, Current.Parts.Length);
+                Assert.Null(pianoRoll.ViewModel.NotesViewModel.PartId);
 
                 EmbeddedHost.BindEmptyEditorUndo(pianoRoll, pianoRoll);
                 var command = OperatingSystem.IsMacOS() ? KeyModifiers.Meta : KeyModifiers.Control;
@@ -1006,9 +1054,9 @@ namespace OpenUtau.UiTest {
                     Key = Key.Z, KeyModifiers = command | KeyModifiers.Shift });
                 HeadlessUi.Flush();
 
-                Assert.Equal(anotherPart ? 2 : 1, empty.parts.Count);
-                Assert.Contains(part, empty.parts);
-                Assert.Same(part, pianoRoll.ViewModel.NotesViewModel.Part);
+                Assert.Equal(anotherPart ? 2 : 1, Current.Parts.Length);
+                Assert.Contains(Current.Parts, p => p.Id == part.Id);
+                Assert.Equal(part.Id, pianoRoll.ViewModel.NotesViewModel.PartId);
             });
         }
 
@@ -1050,11 +1098,11 @@ namespace OpenUtau.UiTest {
                 var notesVm = pianoRoll.ViewModel.NotesViewModel;
                 Assert.True(notesVm.HScrollBarMax > 0);
                 Seek(first.position + 960);
-                Assert.Same(first, notesVm.Part);
+                Assert.Equal(first.Id, notesVm.PartId);
                 Seek(first.End + 960);
-                Assert.Same(first, notesVm.Part);
+                Assert.Equal(first.Id, notesVm.PartId);
                 Seek(second.position + 40 * 480);
-                Assert.Same(first, notesVm.Part);
+                Assert.Equal(first.Id, notesVm.PartId);
                 Assert.True(notesVm.TickOffset > 0);
             });
         }
@@ -1069,7 +1117,7 @@ namespace OpenUtau.UiTest {
                 Assert.True(notesVm.HScrollBarMax < 0);
                 Assert.True(EmbeddedHost.ShowPartIn(pianoRoll, 0, part.position + 480));
                 HeadlessUi.Flush();
-                Assert.Same(part, notesVm.Part);
+                Assert.Equal(part.Id, notesVm.PartId);
                 Assert.InRange(notesVm.TickOffset, notesVm.HScrollBarMin, notesVm.HScrollBarMax);
             });
         }
@@ -1086,8 +1134,8 @@ namespace OpenUtau.UiTest {
 
                 Assert.True(EmbeddedHost.ShowNotesIn(pianoRoll, 0, ticks, true));
                 HeadlessUi.Flush();
-                Assert.Same(second, notesVm.Part);
-                Assert.Equal(wanted, notesVm.Selection.ToList());
+                Assert.Equal(second.Id, notesVm.PartId);
+                AssertSelected(wanted, notesVm);
                 AssertShown(notesVm, wanted);
                 // The first note starts about a quarter of the way across.
                 Assert.Equal(0.25, (wanted[0].position - notesVm.TickOffset) / notesVm.ViewportTicks, 2);
@@ -1096,13 +1144,13 @@ namespace OpenUtau.UiTest {
                 var others = second.notes.Skip(10).Take(1).ToList();
                 Assert.True(EmbeddedHost.ShowNotesIn(pianoRoll, 0, new[] { second.position + others[0].position }, false));
                 HeadlessUi.Flush();
-                Assert.Equal(wanted, notesVm.Selection.ToList());
+                AssertSelected(wanted, notesVm);
                 AssertShown(notesVm, others);
 
                 Assert.False(EmbeddedHost.ShowNotesIn(pianoRoll, 0, new[] { 7 }, true));
                 Assert.False(EmbeddedHost.ShowNotesIn(pianoRoll, 5, ticks, true));
-                Assert.Same(second, notesVm.Part);
-                Assert.Equal(wanted, notesVm.Selection.ToList());
+                Assert.Equal(second.Id, notesVm.PartId);
+                AssertSelected(wanted, notesVm);
             });
         }
 
@@ -1115,8 +1163,8 @@ namespace OpenUtau.UiTest {
                 Assert.True(EmbeddedHost.ShowNotesIn(pianoRoll, 0, wanted.Select(n => second.position + n.position).ToList(), true));
             }, test: pianoRoll => {
                 var notesVm = pianoRoll.ViewModel.NotesViewModel;
-                Assert.Same(second, notesVm.Part);
-                Assert.Equal(wanted, notesVm.Selection.ToList());
+                Assert.Equal(second.Id, notesVm.PartId);
+                AssertSelected(wanted, notesVm);
                 AssertShown(notesVm, wanted);
                 Assert.Equal(0.25, (wanted[0].position - notesVm.TickOffset) / notesVm.ViewportTicks, 2);
             });
@@ -1131,7 +1179,7 @@ namespace OpenUtau.UiTest {
                 Assert.True(EmbeddedHost.ShowPartIn(pianoRoll, 0, second.position + 80 * 480));
             }, test: pianoRoll => {
                 var notesVm = pianoRoll.ViewModel.NotesViewModel;
-                Assert.Same(second, notesVm.Part);
+                Assert.Equal(second.Id, notesVm.PartId);
                 Assert.Equal(80 * 480, notesVm.TickOffset + notesVm.ViewportTicks / 2, 0);
             });
         }
@@ -1145,7 +1193,7 @@ namespace OpenUtau.UiTest {
                 Assert.Equal(0, notesVm.TickOffset);
                 Assert.True(EmbeddedHost.ShowPartIn(pianoRoll, 0, second.position + 80 * 480));
                 HeadlessUi.Flush();
-                Assert.Same(second, notesVm.Part);
+                Assert.Equal(second.Id, notesVm.PartId);
                 Assert.Equal(80 * 480, notesVm.TickOffset + notesVm.ViewportTicks / 2, 0);
             });
         }
@@ -1159,7 +1207,7 @@ namespace OpenUtau.UiTest {
                 int tick = second.position + 80 * 480;
                 Assert.True(EmbeddedHost.ShowPartIn(pianoRoll, 0, tick));
                 HeadlessUi.Flush();
-                Assert.Same(second, notesVm.Part);
+                Assert.Equal(second.Id, notesVm.PartId);
                 // The part opens centred on the tick.
                 Assert.Equal(80 * 480, notesVm.TickOffset + notesVm.ViewportTicks / 2, 0);
 
@@ -1174,11 +1222,11 @@ namespace OpenUtau.UiTest {
 
                 // In a gap the part before it opens, and another track's part is found the same way.
                 Assert.True(EmbeddedHost.ShowPartIn(pianoRoll, 0, first.End + 960));
-                Assert.Same(first, notesVm.Part);
+                Assert.Equal(first.Id, notesVm.PartId);
                 Assert.True(EmbeddedHost.ShowPartIn(pianoRoll, 1, 0));
-                Assert.Same(other, notesVm.Part);
+                Assert.Equal(other.Id, notesVm.PartId);
                 Assert.False(EmbeddedHost.ShowPartIn(pianoRoll, 5, 0));
-                Assert.Same(other, notesVm.Part);
+                Assert.Equal(other.Id, notesVm.PartId);
             });
         }
 
@@ -1213,23 +1261,22 @@ namespace OpenUtau.UiTest {
             var told = new List<int>();
             WithPianoRoll(project, first, pianoRoll => {
                 try {
-                    WaitForPhonemes(project);
+                    WaitForPhonemes();
                     EmbeddedHost.Listen(told.Add);
-                    var note = first.notes.ElementAt(0);
                     DocManager.Inst.StartUndoGroup("test");
-                    DocManager.Inst.ExecuteCmd(new ChangeNoteLyricCommand(first, note, "la"));
-                    using (var json = JsonDocument.Parse(EmbeddedNotes.PhonemesJson(project))) {
+                    DocManager.Inst.ExecuteCmd(new ChangeNoteLyricCommand(first.Id, first.notes.First().Id, "la"));
+                    using (var json = JsonDocument.Parse(EmbeddedNotes.PhonemesJson(Current))) {
                         Assert.True(json.RootElement.GetProperty("pending").GetBoolean());
                         Assert.True(json.RootElement.GetProperty("tracks")[0].GetProperty("pending").GetBoolean());
                     }
-                    DocManager.Inst.ExecuteCmd(new ChangeNoteLyricCommand(first, first.notes.ElementAt(1), "li"));
+                    DocManager.Inst.ExecuteCmd(new ChangeNoteLyricCommand(first.Id, first.notes.ElementAt(1).Id, "li"));
                     DocManager.Inst.EndUndoGroup();
                     // Never told within a call into OpenUtau.
                     Assert.Empty(told);
 
-                    WaitForPhonemes(project);
+                    WaitForPhonemes();
                     Assert.Contains(0, told);
-                    using (var json = JsonDocument.Parse(EmbeddedNotes.PhonemesJson(project))) {
+                    using (var json = JsonDocument.Parse(EmbeddedNotes.PhonemesJson(Current))) {
                         Assert.False(json.RootElement.GetProperty("pending").GetBoolean());
                         var notes = json.RootElement.GetProperty("tracks")[0].GetProperty("notes");
                         var la = notes.EnumerateArray().First();
@@ -1247,10 +1294,9 @@ namespace OpenUtau.UiTest {
             var project = Core.Format.Ustx.Create();
             var part = new UVoicePart { trackNo = 0, Duration = 1920 };
             project.parts.Add(part);
-            project.AfterLoad();
             Renderable(project);
             WithPianoRoll(project, part, pianoRoll => {
-                var snapshot = Snapshot(project);
+                var snapshot = Snapshot();
                 Assert.Equal(0, snapshot.GetProperty("rendering").GetInt32());
                 Assert.Equal(0, snapshot.GetProperty("failed").GetInt32());
                 Assert.Equal(0, snapshot.GetProperty("parts").GetArrayLength());
@@ -1262,11 +1308,11 @@ namespace OpenUtau.UiTest {
             var project = Project(out var first, out var second);
             WithPianoRoll(project, first, pianoRoll => {
                 DocManager.Inst.StartUndoGroup("test");
-                DocManager.Inst.ExecuteCmd(new ChangeNoteLyricCommand(first, first.notes.ElementAt(0), "la"));
+                DocManager.Inst.ExecuteCmd(new ChangeNoteLyricCommand(first.Id, first.notes.First().Id, "la"));
                 DocManager.Inst.EndUndoGroup();
                 DocManager.Inst.FlushValidation();
 
-                var (text, rendering) = EmbeddedMix.Snapshot(project, true);
+                var (text, rendering) = EmbeddedMix.Snapshot(Current, true);
 
                 using var json = JsonDocument.Parse(text);
                 var root = json.RootElement;
@@ -1281,15 +1327,15 @@ namespace OpenUtau.UiTest {
                 Assert.Equal(0, song.GetProperty("tempos")[0].GetProperty("position").GetInt32());
                 Assert.Equal(120, song.GetProperty("tempos")[0].GetProperty("bpm").GetDouble());
                 Assert.Equal(4, song.GetProperty("timeSignatures")[0].GetProperty("beatPerBar").GetInt32());
-                Assert.Equal(project.tracks[1].TrackName, song.GetProperty("tracks")[1].GetProperty("name").GetString());
+                Assert.Equal(Current.Tracks[1].TrackName, song.GetProperty("tracks")[1].GetProperty("name").GetString());
                 // Voice parts in track order, then by position: the edited one, the long one, then track 2's.
                 var parts = song.GetProperty("parts");
                 Assert.Equal(new[] { 0, 19200, 1920 }, parts.EnumerateArray().Select(p => p.GetProperty("position").GetInt32()));
                 Assert.Equal(1, parts[2].GetProperty("trackNo").GetInt32());
                 Assert.Equal("part at 19200", parts[1].GetProperty("name").GetString());
                 // OpenUtau lengthens a part to the beat after its last note.
-                Assert.Equal(second.Duration, parts[1].GetProperty("duration").GetInt32());
-                Assert.True(second.Duration > 160 * 480);
+                Assert.Equal(Live(second).Duration, parts[1].GetProperty("duration").GetInt32());
+                Assert.True(Live(second).Duration > 160 * 480);
                 var notes = parts[0].GetProperty("notes");
                 Assert.Equal(4, notes.GetArrayLength());
                 Assert.Equal("la", notes[0].GetProperty("lyric").GetString());
@@ -1298,16 +1344,17 @@ namespace OpenUtau.UiTest {
                 Assert.Equal(480, notes[1].GetProperty("duration").GetInt32());
                 Assert.Equal(61, notes[1].GetProperty("tone").GetInt32());
 
-                using var unchanged = JsonDocument.Parse(EmbeddedMix.Snapshot(project, false).json);
+                using var unchanged = JsonDocument.Parse(EmbeddedMix.Snapshot(Current, false).json);
                 Assert.False(unchanged.RootElement.TryGetProperty("song", out _));
                 // The song names a singer by its ID, as the USTX does.
-                project.tracks[1].Singer = new TestSinger();
-                using var named = JsonDocument.Parse(EmbeddedMix.Snapshot(project, true).json);
+                string withSinger = "";
+                TrackBarTest.WithInstalled(new TestSinger(), () => withSinger = EmbeddedMix.Snapshot(Current, true).json);
+                using var named = JsonDocument.Parse(withSinger);
                 Assert.Equal("test", named.RootElement.GetProperty("song").GetProperty("tracks")[1].GetProperty("singer").GetString());
                 // A singer that isn't installed keeps the ID its file named, as loading the file leaves it.
-                project.tracks[1].singer = "missing-singer";
-                project.tracks[1].Singer = USinger.CreateMissing("missing-singer");
-                using var missing = JsonDocument.Parse(EmbeddedMix.Snapshot(project, true).json);
+                DocManager.Inst.ApplyTransientDocEdit(doc => ProjectDocReducers.UpdateTrack(doc, doc.Tracks[1].Id,
+                    track => track with { SingerId = "missing-singer" }));
+                using var missing = JsonDocument.Parse(EmbeddedMix.Snapshot(Current, true).json);
                 Assert.Equal("missing-singer",
                     missing.RootElement.GetProperty("song").GetProperty("tracks")[1].GetProperty("singer").GetString());
                 Assert.Equal("", missing.RootElement.GetProperty("tracks")[1].GetProperty("singer").GetString());
@@ -1323,11 +1370,12 @@ namespace OpenUtau.UiTest {
             try {
                 Core.Util.Preferences.Default.PlaySineWhenNoSinger = true;
                 EmbeddedHost.KeepSingerlessTracksSilent();
-                foreach (var track in project.tracks) track.RendererSettings.Validate(track);
                 WithPianoRoll(project, first, pianoRoll => {
-                    WaitForPhonemes(project);
-                    Assert.Null(project.tracks[0].RendererSettings.Renderer);
-                    Assert.Empty(RenderPhrase.FromPart(project, project.tracks[0], first));
+                    WaitForPhonemes();
+                    Assert.Null(Renderers.ResolveRenderer(Current.Tracks[0]));
+                    AppSession.Current.WorkGraph.TryGetRenderPhrases(first.Id, out var phrases);
+                    Assert.True(phrases.IsDefaultOrEmpty);
+                    Assert.Equal(0, Snapshot().GetProperty("rendering").GetInt32());
                 });
             } finally {
                 SineRenderer.Disabled = false;
@@ -1340,8 +1388,8 @@ namespace OpenUtau.UiTest {
             var project = Renderable(Project(out var first, out _));
             WithPianoRoll(project, first, pianoRoll => {
                 EmbeddedMix.Listen(null);
-                var before = RenderAll(project).GetProperty("parts")[0].GetProperty("audioHash").GetString();
-                int Count(string name) => Snapshot(project).GetProperty(name).GetInt32();
+                var before = RenderAll().GetProperty("parts")[0].GetProperty("audioHash").GetString();
+                int Count(string name) => Snapshot().GetProperty(name).GetInt32();
                 var prefs = Core.Util.Preferences.Default;
                 bool preRender = prefs.PreRender;
                 // No pass starts for the edit, so its part waits as one a failed pass left would.
@@ -1354,10 +1402,10 @@ namespace OpenUtau.UiTest {
                     DocManager.Inst.ExecuteCmd(new ToastNotification("Pianoroll", "Failed to pre-render.", "errors.failed.prerender"));
                     HeadlessUi.Flush();
 
-                    var failed = Snapshot(project);
+                    var failed = Snapshot();
                     Assert.Equal((0, waiting), (failed.GetProperty("rendering").GetInt32(), failed.GetProperty("failed").GetInt32()));
                     // Still read again while they wait, as a phrase build can land after the failure and tells nothing.
-                    Assert.Equal(waiting, EmbeddedMix.Snapshot(project, false).waiting);
+                    Assert.Equal(waiting, EmbeddedMix.Snapshot(Current, false).waiting);
                     // The part the pass left keeps its last audio, marked outdated.
                     var left = failed.GetProperty("parts")[0];
                     Assert.Equal(before, left.GetProperty("audioHash").GetString());
@@ -1370,7 +1418,7 @@ namespace OpenUtau.UiTest {
                 HeadlessUi.Flush();
 
                 Assert.Equal(0, Count("failed"));
-                var rendered = Rendered(project).GetProperty("parts")[0];
+                var rendered = Rendered().GetProperty("parts")[0];
                 Assert.NotEqual(before, rendered.GetProperty("audioHash").GetString());
                 AssertCurrent(rendered);
             });
@@ -1381,7 +1429,7 @@ namespace OpenUtau.UiTest {
             var project = Renderable(Project(out var first, out _));
             WithPianoRoll(project, first, pianoRoll => {
                 EmbeddedMix.Listen(null);
-                var parts = RenderAll(project).GetProperty("parts");
+                var parts = RenderAll().GetProperty("parts");
                 Assert.Equal(3, parts.GetArrayLength());
                 Assert.All(parts.EnumerateArray(), AssertCurrent);
                 var before = parts[0].GetProperty("audioHash").GetString();
@@ -1389,14 +1437,14 @@ namespace OpenUtau.UiTest {
                 ChangeLyric(first, "la");
 
                 // Only the edited part is outdated, and it keeps its last audio until the new audio is in.
-                parts = Snapshot(project).GetProperty("parts");
+                parts = Snapshot().GetProperty("parts");
                 Assert.Equal(3, parts.GetArrayLength());
                 Assert.Equal(before, parts[0].GetProperty("audioHash").GetString());
                 Assert.True(parts[0].GetProperty("outdated").GetBoolean());
                 AssertCurrent(parts[1]);
                 AssertCurrent(parts[2]);
 
-                var rendered = Rendered(project).GetProperty("parts")[0];
+                var rendered = Rendered().GetProperty("parts")[0];
                 Assert.NotEqual(before, rendered.GetProperty("audioHash").GetString());
                 AssertCurrent(rendered);
             });
@@ -1407,17 +1455,17 @@ namespace OpenUtau.UiTest {
             var project = Renderable(Project(out var first, out _));
             WithPianoRoll(project, first, pianoRoll => {
                 EmbeddedMix.Listen(null);
-                var before = RenderAll(project).GetProperty("parts")[0].GetProperty("audioHash").GetString();
+                var before = RenderAll().GetProperty("parts")[0].GetProperty("audioHash").GetString();
 
                 ChangeLyric(first, "la");
-                var outdated = Snapshot(project).GetProperty("parts")[0];
+                var outdated = Snapshot().GetProperty("parts")[0];
                 Assert.Equal(before, outdated.GetProperty("audioHash").GetString());
                 Assert.True(outdated.GetProperty("outdated").GetBoolean());
                 DocManager.Inst.Undo();
 
                 // The part names the same audio as it did while outdated, and its entry still changes, so a snapshot
                 // that differs from the last one sent tells the application the part is current again.
-                var current = Rendered(project).GetProperty("parts")[0];
+                var current = Rendered().GetProperty("parts")[0];
                 Assert.Equal(before, current.GetProperty("audioHash").GetString());
                 AssertCurrent(current);
                 Assert.NotEqual(outdated.GetRawText(), current.GetRawText());
@@ -1444,16 +1492,16 @@ namespace OpenUtau.UiTest {
             var arrive = new PhonemesArrive(log);
             WithPianoRoll(project, first, pianoRoll => {
                 try {
-                    WaitForPhonemes(project);
+                    WaitForPhonemes();
                     EmbeddedHost.Listen(change => log.Add($"told {change}"));
                     DocManager.Inst.AddSubscriber(arrive);
                     DocManager.Inst.StartUndoGroup("test");
                     foreach (var note in first.notes) {
-                        DocManager.Inst.ExecuteCmd(new ChangeNoteLyricCommand(first, note, "o"));
+                        DocManager.Inst.ExecuteCmd(new ChangeNoteLyricCommand(first.Id, note.Id, "o"));
                     }
                     DocManager.Inst.EndUndoGroup();
                     Assert.Empty(log);
-                    WaitForPhonemes(project);
+                    WaitForPhonemes();
 
                     // The burst is told once. Phonemes for it may arrive before or after, and are told again
                     // unless they arrive while a telling is waiting.
@@ -1468,9 +1516,9 @@ namespace OpenUtau.UiTest {
                     EmbeddedHost.Listen(null);
                     log.Clear();
                     DocManager.Inst.StartUndoGroup("test");
-                    DocManager.Inst.ExecuteCmd(new ChangeNoteLyricCommand(first, first.notes.ElementAt(0), "u"));
+                    DocManager.Inst.ExecuteCmd(new ChangeNoteLyricCommand(first.Id, first.notes.First().Id, "u"));
                     DocManager.Inst.EndUndoGroup();
-                    WaitForPhonemes(project);
+                    WaitForPhonemes();
                     Assert.DoesNotContain(log, entry => entry.StartsWith("told"));
                 } finally {
                     EmbeddedHost.Listen(null);
@@ -1481,10 +1529,10 @@ namespace OpenUtau.UiTest {
 
         // Notes each part whose phonemes arrive though the open project doesn't have it.
         sealed class ForeignPhonemes : ICmdSubscriber {
-            public readonly List<UPart> parts = new();
+            public readonly List<Guid> parts = new();
             public void OnNext(UCommand cmd, bool isUndo) {
-                if (cmd is PhonemizedNotification phonemized && !DocManager.Inst.Project.parts.Contains(phonemized.part)) {
-                    parts.Add(phonemized.part);
+                if (cmd is PhonemizedNotification phonemized && !Current.TryGetPart(phonemized.PartId, out _)) {
+                    parts.Add(phonemized.PartId);
                 }
             }
         }
@@ -1506,7 +1554,7 @@ namespace OpenUtau.UiTest {
             Directory.CreateDirectory(folder);
             WithPianoRoll(project, first, pianoRoll => {
                 try {
-                    WaitForPhonemes(project);
+                    WaitForPhonemes();
                     DocManager.Inst.AddSubscriber(foreign);
                     var source = Path.Combine(folder, "song.svp");
                     File.WriteAllText(source, svp);
@@ -1516,7 +1564,7 @@ namespace OpenUtau.UiTest {
                     // The phonemizer takes requests in order, and answers a batch of them at once, so answers for the
                     // import arrive by the time an edit made after it has its phonemes, or straight after.
                     ChangeLyric(first, "o");
-                    WaitForPhonemes(project);
+                    WaitForPhonemes();
                     for (int i = 0; i < 20; ++i) {
                         Thread.Sleep(10);
                         HeadlessUi.Flush();
@@ -1531,7 +1579,7 @@ namespace OpenUtau.UiTest {
 
         // Runs the test on the piano roll of Project's two tracks, named Lead and Harmony at 96 bpm, with a folder of
         // its own.
-        static void WithTracks(Action<UProject, UVoicePart, string> test) {
+        static void WithTracks(Action<UVoicePart, string> test) {
             var project = Project(out var first, out _);
             project.tempos[0].bpm = 96;
             project.tracks[0].TrackName = "Lead";
@@ -1540,45 +1588,44 @@ namespace OpenUtau.UiTest {
             Directory.CreateDirectory(folder);
             WithPianoRoll(project, first, _ => {
                 try {
-                    test(project, first, folder);
+                    test(first, folder);
                 } finally {
                     Directory.Delete(folder, recursive: true);
                 }
             });
         }
 
-        static IEnumerable<(int position, int notes)> PartsOf(UProject project, int trackNo) =>
-            project.parts.OfType<UVoicePart>().Where(p => p.trackNo == trackNo)
-                .OrderBy(p => p.position).Select(p => (p.position, p.notes.Count));
+        static IEnumerable<(int position, int notes)> PartsOf(int trackNo) =>
+            Current.Parts.OfType<VoicePartDoc>().Where(p => p.TrackNo == trackNo)
+                .OrderBy(p => p.Position).Select(p => (p.Position, p.Notes.Length));
 
         [Fact]
-        public void AddedTracksFollowTheOthersAndOneUndoTakesThemAway() => WithTracks((project, _, folder) => {
+        public void AddedTracksFollowTheOthersAndOneUndoTakesThemAway() => WithTracks((_, folder) => {
             var copy = Core.Format.Ustx.Create();
             AddPart(copy, 0, 960, 3);
-            copy.AfterLoad();
-            copy.tracks[0].Singer = USinger.CreateMissing("test");
+            copy.tracks[0].singer = "test";
             var source = Path.Combine(folder, "copy.ustx");
-            Assert.True(Core.Format.Ustx.Save(source, copy));
+            Core.Format.Ustx.Save(source, copy);
 
             var added = EmbeddedHost.AddTracks(source, "Lead 2");
-            Assert.Same(project.tracks[2], added);
-            Assert.Equal(new[] { "Lead", "Harmony", "Lead 2" }, project.tracks.Select(t => t.TrackName));
-            Assert.Equal(new[] { (960, 3) }, PartsOf(project, 2));
-            Assert.Equal(96, project.tempos[0].bpm);
-            WaitForPhonemes(project);
+            Assert.Equal(Current.Tracks[2].Id, added.Id);
+            Assert.Equal(new[] { "Lead", "Harmony", "Lead 2" }, Current.Tracks.Select(t => t.TrackName));
+            Assert.Equal(new[] { (960, 3) }, PartsOf(2));
+            Assert.Equal(96, Current.TimeAxis.Tempos[0].Bpm);
+            WaitForPhonemes();
 
             DocManager.Inst.Undo();
-            Assert.Equal(new[] { "Lead", "Harmony" }, project.tracks.Select(t => t.TrackName));
-            Assert.Empty(PartsOf(project, 2));
+            Assert.Equal(new[] { "Lead", "Harmony" }, Current.Tracks.Select(t => t.TrackName));
+            Assert.Empty(PartsOf(2));
             DocManager.Inst.Redo();
-            Assert.Equal(new[] { "Lead", "Harmony", "Lead 2" }, project.tracks.Select(t => t.TrackName));
-            Assert.Equal(new[] { (960, 3) }, PartsOf(project, 2));
+            Assert.Equal(new[] { "Lead", "Harmony", "Lead 2" }, Current.Tracks.Select(t => t.TrackName));
+            Assert.Equal(new[] { (960, 3) }, PartsOf(2));
         });
 
         // A SynthV copy's vocal modes come in as curves of their own, such as Whisper, which a DiffSinger singer sings
         // only once they are copied onto one of its voice colors. Adding the copy offers that, as opening it does.
         [Fact]
-        public void AnAddedTrackOffersToMapItsVocalModes() => WithTracks((project, _, folder) => {
+        public void AnAddedTrackOffersToMapItsVocalModes() => WithTracks((_, folder) => {
             var singer = new ColoredSinger();
             var singers = SingerManager.Inst.Singers;
             singers[singer.Id] = singer;
@@ -1593,10 +1640,9 @@ namespace OpenUtau.UiTest {
                 curve.xs.AddRange(new[] { 960, 1440 });
                 curve.ys.AddRange(new[] { 20, 60 });
                 part.curves.Add(curve);
-                copy.AfterLoad();
                 copy.tracks[0].Singer = singer;
                 var source = Path.Combine(folder, "copy.ustx");
-                Assert.True(Core.Format.Ustx.Save(source, copy));
+                Core.Format.Ustx.Save(source, copy);
 
                 EmbeddedHost.AddTracks(source, "Lead 2");
                 HeadlessUi.Flush();
@@ -1605,8 +1651,8 @@ namespace OpenUtau.UiTest {
                 Assert.IsType<VoiceColorMappingViewModel>(dialog.DataContext).ColorMappings[1].SelectedIndex = 1;
                 Accept(dialog);
 
-                var added = Assert.Single(project.parts.OfType<UVoicePart>(), p => p.trackNo == 2);
-                Assert.Equal(40, Assert.Single(added.curves, c => c.abbr == "cl02").Sample(1200));
+                var added = Assert.Single(Current.Parts.OfType<VoicePartDoc>(), p => p.TrackNo == 2);
+                Assert.Equal(40, Assert.Single(added.Curves, c => c.Abbr == "cl02").Sample(1200, 0));
             } finally {
                 DocManager.Inst.RemoveSubscriber(remap);
                 singers.Remove(singer.Id);
@@ -1614,48 +1660,48 @@ namespace OpenUtau.UiTest {
         });
 
         [Fact]
-        public void ATrackTheProjectOpenedWithIsRemovedByItsNumber() => WithTracks((project, _, folder) => {
+        public void ATrackTheProjectOpenedWithIsRemovedByItsNumber() => WithTracks((_, folder) => {
             var removed = Path.Combine(folder, "harmony.ustx");
             var track = EmbeddedHost.SaveAndRemoveNumbered(1, removed);
             Assert.Equal("Harmony", track?.TrackName);
-            Assert.Equal(new[] { "Lead" }, project.tracks.Select(t => t.TrackName));
-            Assert.Equal(new[] { "Harmony" }, Core.Format.Ustx.Read(removed).tracks.Select(t => t.TrackName));
+            Assert.Equal(new[] { "Lead" }, Current.Tracks.Select(t => t.TrackName));
+            Assert.Equal(new[] { "Harmony" }, Core.Format.Ustx.Load(removed).tracks.Select(t => t.TrackName));
         });
 
         [Theory]
         [InlineData(-1)]
         [InlineData(2)]
-        public void ANumberWithNoTrackRemovesNothing(int number) => WithTracks((project, _, folder) => {
+        public void ANumberWithNoTrackRemovesNothing(int number) => WithTracks((_, folder) => {
             var removed = Path.Combine(folder, "none.ustx");
             Assert.Null(EmbeddedHost.SaveAndRemoveNumbered(number, removed));
-            Assert.Equal(new[] { "Lead", "Harmony" }, project.tracks.Select(t => t.TrackName));
+            Assert.Equal(new[] { "Lead", "Harmony" }, Current.Tracks.Select(t => t.TrackName));
             Assert.False(File.Exists(removed));
         });
 
         [Fact]
-        public void ARemovedTrackIsSavedAloneAndAddsBackAsItWas() => WithTracks((project, first, folder) => {
+        public void ARemovedTrackIsSavedAloneAndAddsBackAsItWas() => WithTracks((first, folder) => {
             var removed = Path.Combine(folder, "lead.ustx");
-            EmbeddedHost.SaveAndRemove(project.tracks[0], removed);
-            Assert.Equal(new[] { "Harmony" }, project.tracks.Select(t => t.TrackName));
-            Assert.Equal(new[] { (1920, 8) }, PartsOf(project, 0));
-            Assert.DoesNotContain(first, project.parts);
+            EmbeddedHost.SaveAndRemove(Current.Tracks[0], removed);
+            Assert.Equal(new[] { "Harmony" }, Current.Tracks.Select(t => t.TrackName));
+            Assert.Equal(new[] { (1920, 8) }, PartsOf(0));
+            Assert.DoesNotContain(Current.Parts, p => p.Id == first.Id);
 
-            var alone = Core.Format.Ustx.Read(removed);
+            var alone = Core.Format.Ustx.Load(removed);
             Assert.Equal(new[] { "Lead" }, alone.tracks.Select(t => t.TrackName));
             Assert.Equal(new[] { (0, 4), (19200, 160) },
-                alone.voiceParts.OrderBy(p => p.position).Select(p => (p.position, p.notes.Count)));
-            Assert.All(alone.voiceParts, p => Assert.Equal(0, p.trackNo));
+                alone.parts.OfType<UVoicePart>().OrderBy(p => p.position).Select(p => (p.position, p.notes.Count)));
+            Assert.All(alone.parts, p => Assert.Equal(0, p.trackNo));
             Assert.Equal(96, alone.tempos[0].bpm);
 
             DocManager.Inst.Undo();
-            Assert.Equal(new[] { "Lead", "Harmony" }, project.tracks.Select(t => t.TrackName));
-            Assert.Equal(new[] { (0, 4), (19200, 160) }, PartsOf(project, 0));
-            Assert.Equal(new[] { (1920, 8) }, PartsOf(project, 1));
+            Assert.Equal(new[] { "Lead", "Harmony" }, Current.Tracks.Select(t => t.TrackName));
+            Assert.Equal(new[] { (0, 4), (19200, 160) }, PartsOf(0));
+            Assert.Equal(new[] { (1920, 8) }, PartsOf(1));
 
             DocManager.Inst.Redo();
             EmbeddedHost.AddTracks(removed, "Lead");
-            Assert.Equal(new[] { "Harmony", "Lead" }, project.tracks.Select(t => t.TrackName));
-            Assert.Equal(new[] { (0, 4), (19200, 160) }, PartsOf(project, 1));
+            Assert.Equal(new[] { "Harmony", "Lead" }, Current.Tracks.Select(t => t.TrackName));
+            Assert.Equal(new[] { (0, 4), (19200, 160) }, PartsOf(1));
         });
 
         // Saves a one-track copy of the project's second track as a USTX in the folder, and gives its path.
@@ -1663,13 +1709,12 @@ namespace OpenUtau.UiTest {
             var source = Path.Combine(folder, "harmony.ustx");
             var copy = Core.Format.Ustx.Create();
             AddPart(copy, 0, 960, 3);
-            copy.AfterLoad();
-            Assert.True(Core.Format.Ustx.Save(source, copy));
+            Core.Format.Ustx.Save(source, copy);
             return source;
         }
 
         [Fact]
-        public void AnAddedTrackTakesTheNameNumberedWhenATrackHasIt() => WithTracks((project, _, folder) => {
+        public void AnAddedTrackTakesTheNameNumberedWhenATrackHasIt() => WithTracks((_, folder) => {
             var source = HarmonyCopy(folder);
             Assert.Equal("Lead 2", EmbeddedHost.AddTracks(source, "Lead").TrackName);
             Assert.Equal("Lead 3", EmbeddedHost.AddTracks(source, "Lead").TrackName);
@@ -1677,14 +1722,14 @@ namespace OpenUtau.UiTest {
         });
 
         [Fact]
-        public void ATrackPutBackKeepsItsNameWhenATrackHasIt() => WithTracks((project, _, folder) => {
+        public void ATrackPutBackKeepsItsNameWhenATrackHasIt() => WithTracks((_, folder) => {
             Assert.Equal("Lead", EmbeddedHost.AddTracksNamed(HarmonyCopy(folder), "Lead").TrackName);
-            Assert.Equal(2, project.tracks.Count(t => t.TrackName == "Lead"));
+            Assert.Equal(2, Current.Tracks.Count(t => t.TrackName == "Lead"));
         });
 
         // The application waits for a snapshot taken after it changes a track, and this one reads as the last one did.
         [Fact]
-        public void ASnapshotFollowsATrackPutBackAsItWas() => WithTracks((project, _, folder) => {
+        public void ASnapshotFollowsATrackPutBackAsItWas() => WithTracks((_, folder) => {
             var ready = typeof(EmbeddedHost).GetField("ready", BindingFlags.NonPublic | BindingFlags.Static)!;
             var told = new List<string>();
             bool Heard(int count) {
@@ -1697,8 +1742,8 @@ namespace OpenUtau.UiTest {
             }
             // With nothing to render, no snapshot comes for a render, and the track put back reads the same.
             DocManager.Inst.StartUndoGroup("test");
-            foreach (var part in project.parts.ToList()) {
-                DocManager.Inst.ExecuteCmd(new RemovePartCommand(project, part));
+            foreach (var part in Current.Parts) {
+                DocManager.Inst.ExecuteCmd(new RemovePartCommand(part.Id));
             }
             DocManager.Inst.EndUndoGroup();
             ready.SetValue(null, true);
@@ -1723,21 +1768,21 @@ namespace OpenUtau.UiTest {
         // The application removes an added track by its ID, so a rename doesn't lose it, and a track that takes its
         // old name isn't taken for it.
         [Fact]
-        public void ATrackKeepsItsIdThroughARenameAndOpenUtausUndo() => WithTracks((project, _, folder) => {
+        public void ATrackKeepsItsIdThroughARenameAndOpenUtausUndo() => WithTracks((_, folder) => {
             var added = EmbeddedHost.AddTracks(HarmonyCopy(folder), "Lead 2");
             int id = EmbeddedHost.IdOf(added);
             DocManager.Inst.StartUndoGroup("test");
-            DocManager.Inst.ExecuteCmd(new RenameTrackCommand(project, added, "Verse"));
-            DocManager.Inst.ExecuteCmd(new RenameTrackCommand(project, project.tracks[1], "Lead 2"));
+            DocManager.Inst.ExecuteCmd(new RenameTrackCommand(added.Id, "Verse"));
+            DocManager.Inst.ExecuteCmd(new RenameTrackCommand(Current.Tracks[1].Id, "Lead 2"));
             DocManager.Inst.EndUndoGroup();
-            Assert.Same(added, EmbeddedHost.TrackWithId(id));
-            Assert.NotEqual(id, EmbeddedHost.IdOf(project.tracks[1]));
+            Assert.Equal(added.Id, EmbeddedHost.TrackWithId(id)?.Id);
+            Assert.NotEqual(id, EmbeddedHost.IdOf(Current.Tracks[1]));
 
             EmbeddedHost.SaveAndRemove(added, Path.Combine(folder, "verse.ustx"));
             Assert.Null(EmbeddedHost.TrackWithId(id));
             DocManager.Inst.Undo();
-            Assert.Same(added, EmbeddedHost.TrackWithId(id));
-            Assert.Equal("Verse", added.TrackName);
+            Assert.Equal(added.Id, EmbeddedHost.TrackWithId(id)?.Id);
+            Assert.Equal("Verse", EmbeddedHost.TrackWithId(id)?.TrackName);
         });
 
         // The projects OpenUtau opens, by file.
@@ -1745,7 +1790,7 @@ namespace OpenUtau.UiTest {
             public readonly List<string> files = new();
             public void OnNext(UCommand cmd, bool isUndo) {
                 if (cmd is LoadProjectNotification load) {
-                    files.Add(load.project.FilePath ?? "");
+                    files.Add(load.Project.FilePath);
                 }
             }
         }
@@ -1769,19 +1814,18 @@ namespace OpenUtau.UiTest {
         }
 
         static void WithOpening(Action<string, Opened> test) => HeadlessUi.Run(() => {
-            MainWindowTest.InitCore();
-            DocManager.Inst.RequestFrame = null;
+            InitEmbedded();
             var folder = Path.Combine(Path.GetTempPath(), "OpenUtauEmbeddedOpenTest", Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder);
             var opened = new Opened();
-            DocManager.Inst.ExecuteCmd(new LoadProjectNotification(Core.Format.Ustx.Create()));
+            OpenProject(Core.Format.Ustx.Create());
             DocManager.Inst.AddSubscriber(opened);
             try {
                 test(folder, opened);
             } finally {
                 DocManager.Inst.RemoveSubscriber(opened);
                 HeadlessUi.Errors.Clear();
-                DocManager.Inst.ExecuteCmd(new LoadProjectNotification(Core.Format.Ustx.Create()));
+                OpenProject(Core.Format.Ustx.Create());
                 HeadlessUi.Flush();
                 Directory.Delete(folder, recursive: true);
             }
@@ -1791,24 +1835,24 @@ namespace OpenUtau.UiTest {
             var path = Path.Combine(folder, name);
             var project = Project(out _, out _);
             project.name = name;
-            Assert.True(Core.Format.Ustx.Save(path, project));
+            Core.Format.Ustx.Save(path, project);
             return path;
         }
 
         [Fact]
         public void AProjectOpensAfterTheCallWithTheOldOneOpenUntilThen() => WithOpening((folder, opened) => {
             var path = Saved(folder, "song.ustx");
-            var before = DocManager.Inst.Project;
+            var before = Current;
 
             EmbeddedHost.Open(path);
             Assert.True(EmbeddedHost.Opening);
-            Assert.Same(before, DocManager.Inst.Project);
+            Assert.Same(before, Current);
             Assert.Empty(opened.files);
 
             OpenAndWait();
             Assert.Equal(new[] { path }, opened.files);
-            Assert.Equal(path, DocManager.Inst.Project.FilePath);
-            Assert.Equal(3, DocManager.Inst.Project.parts.Count);
+            Assert.Equal(path, Current.FilePath);
+            Assert.Equal(3, Current.Parts.Length);
             Assert.Null(EmbeddedHost.Unopened);
         });
 
@@ -1817,30 +1861,29 @@ namespace OpenUtau.UiTest {
             var path = Saved(folder, "song.ustx");
             OpenAndWait(path);
             var saved = File.ReadAllText(path);
-            var project = DocManager.Inst.Project;
             DocManager.Inst.StartUndoGroup("test");
-            DocManager.Inst.ExecuteCmd(new RenameTrackCommand(project, project.tracks[0], "Edited"));
+            DocManager.Inst.ExecuteCmd(new RenameTrackCommand(Current.Tracks[0].Id, "Edited"));
             DocManager.Inst.EndUndoGroup();
             var copy = Path.Combine(folder, "recovery.ustx");
 
             EmbeddedHost.WriteCopy(copy);
             Assert.False(DocManager.Inst.ChangesSaved);
-            Assert.Equal(path, project.FilePath);
+            Assert.Equal(path, Current.FilePath);
             Assert.Equal(saved, File.ReadAllText(path));
             Assert.Equal(new[] { "recovery.ustx", "song.ustx" }, Directory.GetFiles(folder).Select(Path.GetFileName).Order());
 
             EmbeddedHost.Open(path, copy);
             OpenAndWait();
             Assert.Equal(new[] { path, path }, opened.files);
-            Assert.Equal(path, DocManager.Inst.Project.FilePath);
-            Assert.Equal("Edited", DocManager.Inst.Project.tracks[0].TrackName);
-            Assert.Equal(3, DocManager.Inst.Project.parts.Count);
+            Assert.Equal(path, Current.FilePath);
+            Assert.Equal("Edited", Current.Tracks[0].TrackName);
+            Assert.Equal(3, Current.Parts.Length);
             Assert.False(DocManager.Inst.ChangesSaved);
             Assert.Equal(saved, File.ReadAllText(path));
 
             // The project opened as saved has no changes.
             OpenAndWait(path);
-            Assert.NotEqual("Edited", DocManager.Inst.Project.tracks[0].TrackName);
+            Assert.NotEqual("Edited", Current.Tracks[0].TrackName);
             Assert.True(DocManager.Inst.ChangesSaved);
 
             EmbeddedHost.Open(path, copy);
@@ -1848,7 +1891,7 @@ namespace OpenUtau.UiTest {
             Assert.True(EmbeddedHost.Save());
             Assert.True(DocManager.Inst.ChangesSaved);
             OpenAndWait(path);
-            Assert.Equal("Edited", DocManager.Inst.Project.tracks[0].TrackName);
+            Assert.Equal("Edited", Current.Tracks[0].TrackName);
         });
 
         // The application's Save As writes the project for its new place, saves the session that names it, and only then
@@ -1858,34 +1901,34 @@ namespace OpenUtau.UiTest {
             var path = Saved(folder, "song.ustx");
             OpenAndWait(path);
             var saved = File.ReadAllText(path);
-            var project = DocManager.Inst.Project;
+            var project = Current.Id;
             var wave = new UWavePart { FilePath = Path.Combine(folder, "take.wav"), name = "take", trackNo = 0 };
             DocManager.Inst.StartUndoGroup("test");
-            DocManager.Inst.ExecuteCmd(new AddPartCommand(project, wave));
-            DocManager.Inst.ExecuteCmd(new RenameTrackCommand(project, project.tracks[0], "Edited"));
+            DocManager.Inst.ExecuteCmd(new AddPartCommand(MutableProjectBridge.FromMutable(wave)));
+            DocManager.Inst.ExecuteCmd(new RenameTrackCommand(Current.Tracks[0].Id, "Edited"));
             DocManager.Inst.EndUndoGroup();
             var media = Directory.CreateDirectory(Path.Combine(folder, "new.media")).FullName;
             var own = Path.Combine(media, "new.ustx");
 
             EmbeddedHost.WriteAs(own);
-            Assert.Equal(path, project.FilePath);
+            Assert.Equal(path, Current.FilePath);
             Assert.False(DocManager.Inst.ChangesSaved);
             Assert.Contains("../take.wav", File.ReadAllText(own).Replace('\\', '/'));
 
             EmbeddedHost.Move(own);
-            Assert.Same(project, DocManager.Inst.Project);
+            Assert.Equal(project, Current.Id);
             Assert.Equal(new[] { path }, opened.files);
-            Assert.Equal(own, project.FilePath);
+            Assert.Equal(own, Current.FilePath);
             Assert.True(DocManager.Inst.ChangesSaved);
             Assert.Equal(saved, File.ReadAllText(path));
 
             DocManager.Inst.Undo();
-            Assert.NotEqual("Edited", project.tracks[0].TrackName);
+            Assert.NotEqual("Edited", Current.Tracks[0].TrackName);
             Assert.False(DocManager.Inst.ChangesSaved);
             DocManager.Inst.Redo();
             Assert.True(DocManager.Inst.ChangesSaved);
             DocManager.Inst.StartUndoGroup("test");
-            DocManager.Inst.ExecuteCmd(new RenameTrackCommand(project, project.tracks[0], "Later"));
+            DocManager.Inst.ExecuteCmd(new RenameTrackCommand(Current.Tracks[0].Id, "Later"));
             DocManager.Inst.EndUndoGroup();
             Assert.True(EmbeddedHost.Save());
             Assert.Contains("Later", File.ReadAllText(own));
@@ -1897,7 +1940,7 @@ namespace OpenUtau.UiTest {
             var path = Saved(folder, "song.ustx");
             OpenAndWait(path);
             Assert.Throws<FileNotFoundException>(() => EmbeddedHost.Move(Path.Combine(folder, "missing.ustx")));
-            Assert.Equal(path, DocManager.Inst.Project.FilePath);
+            Assert.Equal(path, Current.FilePath);
         });
 
         // The empty project in its place would take the new file's name with none of the notes.
@@ -1914,7 +1957,7 @@ namespace OpenUtau.UiTest {
             Assert.False(File.Exists(own));
             File.WriteAllText(own, "another file");
             Assert.Throws<InvalidOperationException>(() => EmbeddedHost.Move(own));
-            Assert.Equal("", DocManager.Inst.Project.FilePath);
+            Assert.Equal("", Current.FilePath);
             Assert.Equal("another file", File.ReadAllText(own));
             HeadlessUi.Errors.Clear();
         });
@@ -1938,10 +1981,9 @@ namespace OpenUtau.UiTest {
             var told = new List<int>();
             EmbeddedHost.Listen(told.Add);
             try {
-                var project = DocManager.Inst.Project;
                 DocManager.Inst.StartUndoGroup("test");
-                DocManager.Inst.ExecuteCmd(new RenameTrackCommand(project, project.tracks[0], "One"));
-                DocManager.Inst.ExecuteCmd(new RenameTrackCommand(project, project.tracks[0], "Two"));
+                DocManager.Inst.ExecuteCmd(new RenameTrackCommand(Current.Tracks[0].Id, "One"));
+                DocManager.Inst.ExecuteCmd(new RenameTrackCommand(Current.Tracks[0].Id, "Two"));
                 DocManager.Inst.EndUndoGroup();
                 HeadlessUi.Flush();
                 Assert.Equal(1, told.Count(change => change == 1));
@@ -1957,6 +1999,28 @@ namespace OpenUtau.UiTest {
                 EmbeddedHost.WriteCopy(Path.Combine(folder, "copy.ustx"));
                 HeadlessUi.Flush();
                 Assert.DoesNotContain(1, told);
+            } finally {
+                EmbeddedHost.Listen(null);
+            }
+        });
+
+        // Added tracks come in as one change of the project rather than a command each.
+        [Fact]
+        public void AnAddedTrackItsUndoAndItsRedoAreEachToldOnce() => WithTracks((_, folder) => {
+            WaitForPhonemes();
+            var told = new List<int>();
+            EmbeddedHost.Listen(told.Add);
+            try {
+                void AssertToldOnce(Action change) {
+                    told.Clear();
+                    change();
+                    WaitForPhonemes();
+                    Assert.Single(told, kind => kind == 1);
+                }
+                var source = HarmonyCopy(folder);
+                AssertToldOnce(() => EmbeddedHost.AddTracks(source, "Lead 2"));
+                AssertToldOnce(() => DocManager.Inst.Undo());
+                AssertToldOnce(() => DocManager.Inst.Redo());
             } finally {
                 EmbeddedHost.Listen(null);
             }
@@ -1980,14 +2044,14 @@ namespace OpenUtau.UiTest {
             OpenAndWait(path);
             Assert.Equal(path, EmbeddedHost.Unopened);
             Assert.Equal(new[] { "" }, opened.files);
-            Assert.Empty(DocManager.Inst.Project.parts);
+            Assert.Empty(Current.Parts);
             Assert.Contains(HeadlessUi.Errors.Snapshot(), error => error.Contains(path));
-            using var snapshot = JsonDocument.Parse(EmbeddedMix.Snapshot(DocManager.Inst.Project, false).json);
+            using var snapshot = JsonDocument.Parse(EmbeddedMix.Snapshot(Current, false).json);
             Assert.Equal(path, snapshot.RootElement.GetProperty("unopened").GetString());
 
             OpenAndWait(Saved(folder, "song.ustx"));
             Assert.Null(EmbeddedHost.Unopened);
-            using var next = JsonDocument.Parse(EmbeddedMix.Snapshot(DocManager.Inst.Project, false).json);
+            using var next = JsonDocument.Parse(EmbeddedMix.Snapshot(Current, false).json);
             Assert.False(next.RootElement.TryGetProperty("unopened", out _));
         });
 
@@ -2018,16 +2082,15 @@ namespace OpenUtau.UiTest {
 
         [Fact]
         public void SaveIsFalseWhenOpenUtauCouldntWriteTheFile() => HeadlessUi.Run(() => {
-            MainWindowTest.InitCore();
+            InitEmbedded();
             var directory = Path.Combine(Path.GetTempPath(), "OpenUtauEmbeddedSaveTest", Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(directory);
             var path = Path.Combine(directory, "song.ustx");
             try {
-                DocManager.Inst.ExecuteCmd(new LoadProjectNotification(Core.Format.Ustx.Create()));
-                DocManager.Inst.ExecuteCmd(new SaveProjectNotification(path));
-                var project = DocManager.Inst.Project;
+                OpenProject(Core.Format.Ustx.Create());
+                Assert.True(DocManager.Inst.SaveProject(path));
                 DocManager.Inst.StartUndoGroup();
-                DocManager.Inst.ExecuteCmd(new RenameTrackCommand(project, project.tracks[0], "Renamed"));
+                DocManager.Inst.ExecuteCmd(new RenameTrackCommand(Current.Tracks[0].Id, "Renamed"));
                 DocManager.Inst.EndUndoGroup();
                 File.SetAttributes(path, FileAttributes.ReadOnly);
                 HeadlessUi.Errors.Clear();
@@ -2035,9 +2098,9 @@ namespace OpenUtau.UiTest {
                 // SaveProject, which the app calls, reports this to the app as an error.
                 Assert.False(EmbeddedHost.Save());
                 Assert.False(DocManager.Inst.ChangesSaved);
-                Assert.Equal(path, project.FilePath);
+                Assert.Equal(path, Current.FilePath);
                 // The project has still been saved to its file before.
-                Assert.True(project.Saved);
+                Assert.True(Current.Saved);
                 Assert.Contains(HeadlessUi.Errors.Snapshot(), error => error.Contains(path));
 
                 File.SetAttributes(path, FileAttributes.Normal);
@@ -2045,7 +2108,7 @@ namespace OpenUtau.UiTest {
                 Assert.True(DocManager.Inst.ChangesSaved);
             } finally {
                 HeadlessUi.Errors.Clear();
-                DocManager.Inst.ExecuteCmd(new LoadProjectNotification(Core.Format.Ustx.Create()));
+                OpenProject(Core.Format.Ustx.Create());
                 if (File.Exists(path)) {
                     File.SetAttributes(path, FileAttributes.Normal);
                 }
@@ -2083,85 +2146,109 @@ namespace OpenUtau.UiTest {
             Assert.False(owner.IsVisible);
         });
 
-        // A track whose notes were written for two voice colors, and whose singer now has three others, as after a
-        // singer change in the track bar. The standalone OpenUtau's main window asks how to map them; the embedded
-        // host has no main window, so it asks itself, over the piano roll.
-        [Fact]
-        public void ASingerWithOtherVoiceColorsAsksHowToMapThem() => HeadlessUi.Run(() => {
-            MainWindowTest.InitCore();
+        // A singer of three voice colors, singing notes whose first is colored 1: the old second color, "strong".
+        static UProject ColoredProject(USinger? singer = null) {
             var project = Core.Format.Ustx.Create();
-            AddPart(project, 0, 0, 2);
-            project.AfterLoad();
-            DocManager.Inst.ExecuteCmd(new LoadProjectNotification(project));
-            var track = project.tracks[0];
-            track.Singer = new TestSinger();
-            track.VoiceColorNames = new[] { "soft", "strong" };
-            track.VoiceColorExp = new UExpressionDescriptor("voice color", Core.Format.Ustx.CLR, false, new[] { "airy", "bright", "dark" });
+            var part = AddPart(project, 0, 0, 2);
+            part.notes.First().phonemeExpressions.Add(new UExpression(Core.Format.Ustx.CLR) { index = 0, value = 1 });
+            project.tracks[0].Singer = singer ?? new TestSinger("test", "airy", "bright", "dark");
+            return project;
+        }
+
+        // The color the first note of the open project sings.
+        static float SungColor() => Assert.Single(((VoicePartDoc)Current.Parts[0]).Notes[0].PhonemeExpressions,
+            e => e.Abbr == Core.Format.Ustx.CLR).Value;
+
+        // Adds an imported vocal mode, Whisper, drawn from the first height at 0 to the second at 480.
+        static void AddWhisper(UProject project, UVoicePart part, int from, int to) {
+            var whisper = new UExpressionDescriptor("Whisper", "whp", 0, 100, 0) { type = UExpressionType.Curve };
+            project.RegisterExpression(whisper);
+            var curve = new UCurve(whisper);
+            curve.xs.AddRange(new[] { 0, 480 });
+            curve.ys.AddRange(new[] { from, to });
+            part.curves.Add(curve);
+        }
+
+        // Opens the project with its singers installed and the embedded host answering remaps, and gives the test the
+        // window that owns their dialogs. With oldColors, the first track's notes were written for those voice colors,
+        // as after a singer change in the track bar.
+        static void WithRemaps(UProject project, string[]? oldColors, Action<Window> test) => HeadlessUi.Run(() => {
+            InitEmbedded();
+            using var singers = InstallSingers(project);
+            OpenProject(project);
+            WaitForPhonemes();
+            if (oldColors != null) {
+                DocManager.Inst.ApplyTransientDocEdit(doc => ProjectDocReducers.UpdateTrack(doc, doc.Tracks[0].Id,
+                    track => track with { VoiceColorNames = ImmutableArray.Create(oldColors) }));
+            }
             var remap = new EmbeddedHost.RemapVoiceColors();
             DocManager.Inst.AddSubscriber(remap);
-            var owner = EmbeddedHost.DialogOwner();
             try {
-                DocManager.Inst.ExecuteCmd(new VoiceColorRemappingNotification(track.TrackNo, true));
-                HeadlessUi.Flush();
-                var dialog = Assert.Single(owner.OwnedWindows.OfType<App.Views.VoiceColorMappingDialog>());
-                var mapping = Assert.IsType<VoiceColorMappingViewModel>(dialog.DataContext);
-                // The first color is the default one.
-                Assert.Equal(new[] { "(Default)", "strong" }, mapping.ColorMappings.Select(m => m.Name));
-                dialog.Close();
-                HeadlessUi.Flush();
-                Assert.False(owner.IsVisible);
+                test(EmbeddedHost.DialogOwner());
             } finally {
                 DocManager.Inst.RemoveSubscriber(remap);
-                DocManager.Inst.ExecuteCmd(new LoadProjectNotification(Core.Format.Ustx.Create()));
+                OpenProject(Core.Format.Ustx.Create());
                 HeadlessUi.Flush();
             }
         });
 
-        // The application can replace the project while a remap dialog is open, since DialogOwner blocks nothing. The
-        // dialog closes, and accepting it late, as its OK button would have, leaves the new project as it was.
-        [Fact]
-        public void ReplacingTheProjectDismissesAPendingRemap() => HeadlessUi.Run(() => {
-            MainWindowTest.InitCore();
-            var project = Core.Format.Ustx.Create();
-            var part = AddPart(project, 0, 0, 2);
-            project.AfterLoad();
-            var track = project.tracks[0];
-            track.Singer = new TestSinger();
-            project.ValidateFull();
-            DocManager.Inst.ExecuteCmd(new LoadProjectNotification(project));
-            WaitForPhonemes(project);
-            // The first phoneme sings the old second color, "strong".
-            var phoneme = part.phonemes.First();
-            phoneme.SetExpression(project, track, Core.Format.Ustx.CLR, 1);
-            track.VoiceColorNames = new[] { "soft", "strong" };
-            track.VoiceColorExp = new UExpressionDescriptor("voice color", Core.Format.Ustx.CLR, false, new[] { "airy", "bright", "dark" });
-            var remap = new EmbeddedHost.RemapVoiceColors();
-            DocManager.Inst.AddSubscriber(remap);
-            var owner = EmbeddedHost.DialogOwner();
-            try {
-                DocManager.Inst.ExecuteCmd(new VoiceColorRemappingNotification(track.TrackNo, true));
-                HeadlessUi.Flush();
-                var dialog = Assert.Single(owner.OwnedWindows.OfType<App.Views.VoiceColorMappingDialog>());
-                // Map "strong" onto "dark".
-                Assert.IsType<VoiceColorMappingViewModel>(dialog.DataContext).ColorMappings[1].SelectedIndex = 2;
+        static readonly string[] SoftAndStrong = { "soft", "strong" };
 
-                var replacement = Core.Format.Ustx.Create();
-                DocManager.Inst.ExecuteCmd(new LoadProjectNotification(replacement));
-                HeadlessUi.Flush();
+        static void AskToRemap(int trackNo) {
+            DocManager.Inst.ExecuteCmd(new VoiceColorRemappingNotification(trackNo, true));
+            HeadlessUi.Flush();
+        }
+
+        static App.Views.VoiceColorMappingDialog OpenMapping(Window owner) =>
+            Assert.Single(owner.OwnedWindows.OfType<App.Views.VoiceColorMappingDialog>());
+
+        // Maps the second of the old colors or modes onto one of the singer's colors.
+        static void MapSecondOnto(App.Views.VoiceColorMappingDialog dialog, int color) =>
+            Assert.IsType<VoiceColorMappingViewModel>(dialog.DataContext).ColorMappings[1].SelectedIndex = color;
+
+        static void Accept(Window dialog) {
+            dialog.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, null);
+            HeadlessUi.Flush();
+        }
+
+        // The standalone OpenUtau's main window asks how to map a singer's other colors; the embedded host has no main
+        // window, so it asks itself, over the piano roll.
+        [Fact]
+        public void ASingerWithOtherVoiceColorsAsksHowToMapThem() => WithRemaps(ColoredProject(), SoftAndStrong, owner => {
+            AskToRemap(0);
+            var dialog = OpenMapping(owner);
+            var mapping = Assert.IsType<VoiceColorMappingViewModel>(dialog.DataContext);
+            // The first color is the default one.
+            Assert.Equal(new[] { "(Default)", "strong" }, mapping.ColorMappings.Select(m => m.Name));
+            dialog.Close();
+            HeadlessUi.Flush();
+            Assert.False(owner.IsVisible);
+        });
+
+        // The application can replace the project while a remap dialog is open, since DialogOwner blocks nothing. The
+        // dialog closes, and accepting it late, as its OK button would have, leaves the new project as it was. The
+        // project is replaced by itself, whose track and singer have the same IDs, as when a file is opened again.
+        [Fact]
+        public void ReplacingTheProjectDismissesAPendingRemap() {
+            var project = ColoredProject();
+            // As a project opened from its file is.
+            project.Saved = true;
+            WithRemaps(project, SoftAndStrong, owner => {
+                AskToRemap(0);
+                var dialog = OpenMapping(owner);
+                MapSecondOnto(dialog, 2);
+
+                OpenProject(project);
+                WaitForPhonemes();
                 Assert.False(dialog.IsVisible);
                 Assert.Empty(owner.OwnedWindows.OfType<App.Views.VoiceColorMappingDialog>());
 
                 dialog.onFinish?.Invoke();
                 HeadlessUi.Flush();
-                Assert.Same(replacement, DocManager.Inst.Project);
                 Assert.True(DocManager.Inst.ChangesSaved);
-                Assert.Equal(1, phoneme.GetExpression(project, track, Core.Format.Ustx.CLR).Item1);
-            } finally {
-                DocManager.Inst.RemoveSubscriber(remap);
-                DocManager.Inst.ExecuteCmd(new LoadProjectNotification(Core.Format.Ustx.Create()));
-                HeadlessUi.Flush();
-            }
-        });
+                Assert.Equal(1, SungColor());
+            });
+        }
 
         // A DiffSinger singer with a default subbank and a "breathy" one.
         sealed class ColoredSinger : USinger {
@@ -2182,197 +2269,94 @@ namespace OpenUtau.UiTest {
         // a dialog, the check stops: it must not go on to ask about the replacement's imported vocal modes with the
         // old track's singer, and add its color curves to the replacement.
         [Fact]
-        public void ReplacingTheProjectStopsTheRemapOfEveryTrack() => HeadlessUi.Run(() => {
-            MainWindowTest.InitCore();
-            var project = Core.Format.Ustx.Create();
-            AddPart(project, 0, 0, 2);
-            project.AfterLoad();
-            DocManager.Inst.ExecuteCmd(new LoadProjectNotification(project));
-            var track = project.tracks[0];
-            track.Singer = new ColoredSinger();
-            track.VoiceColorNames = new[] { "soft", "strong" };
-            track.VoiceColorExp = new UExpressionDescriptor("voice color", Core.Format.Ustx.CLR, false, new[] { "", "breathy" });
-            var remap = new EmbeddedHost.RemapVoiceColors();
-            DocManager.Inst.AddSubscriber(remap);
-            var owner = EmbeddedHost.DialogOwner();
-            try {
-                DocManager.Inst.ExecuteCmd(new VoiceColorRemappingNotification(-1, true));
-                HeadlessUi.Flush();
-                Assert.Single(owner.OwnedWindows.OfType<App.Views.VoiceColorMappingDialog>());
+        public void ReplacingTheProjectStopsTheRemapOfEveryTrack() => WithRemaps(ColoredProject(new ColoredSinger()), SoftAndStrong, owner => {
+            AskToRemap(-1);
+            OpenMapping(owner);
 
-                // The replacement has an imported "Whisper" vocal mode on its first track.
-                var replacement = Core.Format.Ustx.Create();
-                var part = AddPart(replacement, 0, 0, 2);
-                var whisper = new UExpressionDescriptor("Whisper", "whp", 0, 100, 0) { type = UExpressionType.Curve };
-                replacement.RegisterExpression(whisper);
-                var curve = new UCurve(whisper);
-                curve.xs.AddRange(new[] { 0, 480 });
-                curve.ys.AddRange(new[] { 0, 50 });
-                part.curves.Add(curve);
-                replacement.AfterLoad();
-                // As a project opened from its file is.
-                replacement.Saved = true;
-                DocManager.Inst.ExecuteCmd(new LoadProjectNotification(replacement));
-                HeadlessUi.Flush();
-
-                Assert.Empty(owner.OwnedWindows.OfType<App.Views.VoiceColorMappingDialog>());
-                Assert.DoesNotContain(part.curves, c => c.abbr.StartsWith("cl"));
-                Assert.True(DocManager.Inst.ChangesSaved);
-            } finally {
-                DocManager.Inst.RemoveSubscriber(remap);
-                DocManager.Inst.ExecuteCmd(new LoadProjectNotification(Core.Format.Ustx.Create()));
-                HeadlessUi.Flush();
-            }
-        });
-
-        // A loaded project whose first phoneme sings the second of two old colors, "strong", on a track whose singer
-        // now has three others.
-        static UProject ColoredProject(out UTrack track, out UVoicePart part, out UPhoneme phoneme) {
-            // PlaybackManager subscribes to commands before it has finished constructing, so it is made here first,
-            // rather than by the phonemizer's thread while this one loads the project.
-            _ = PlaybackManager.Inst;
-            var project = Core.Format.Ustx.Create();
-            part = AddPart(project, 0, 0, 2);
-            project.AfterLoad();
-            track = project.tracks[0];
-            track.Singer = new TestSinger();
-            project.ValidateFull();
-            DocManager.Inst.ExecuteCmd(new LoadProjectNotification(project));
-            WaitForPhonemes(project);
-            phoneme = part.phonemes.First();
-            phoneme.SetExpression(project, track, Core.Format.Ustx.CLR, 1);
-            track.VoiceColorNames = new[] { "soft", "strong" };
-            track.VoiceColorExp = new UExpressionDescriptor("voice color", Core.Format.Ustx.CLR, false, new[] { "airy", "bright", "dark" });
-            return project;
-        }
-
-        static App.Views.VoiceColorMappingDialog OpenMapping(Window owner) =>
-            Assert.Single(owner.OwnedWindows.OfType<App.Views.VoiceColorMappingDialog>());
-
-        static void Accept(Window dialog) {
-            dialog.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, null);
+            // The replacement has an imported vocal mode on its first track.
+            var replacement = Core.Format.Ustx.Create();
+            AddWhisper(replacement, AddPart(replacement, 0, 0, 2), 0, 50);
+            replacement.Saved = true;
+            OpenProject(replacement);
             HeadlessUi.Flush();
-        }
+
+            Assert.Empty(owner.OwnedWindows.OfType<App.Views.VoiceColorMappingDialog>());
+            Assert.DoesNotContain(((VoicePartDoc)Current.Parts[0]).Curves, c => c.Abbr.StartsWith("cl"));
+            Assert.True(DocManager.Inst.ChangesSaved);
+        });
 
         // The track bar stays usable while a remap dialog is open, so the track can change singer again. That asks
         // anew and closes the first dialog, and a late accept of it, as its OK button would have, maps nothing onto the
         // new singer.
         [Fact]
-        public void ASecondSingerChangeSupersedesTheFirstRemap() => HeadlessUi.Run(() => {
-            MainWindowTest.InitCore();
-            var project = ColoredProject(out var track, out _, out var phoneme);
-            var remap = new EmbeddedHost.RemapVoiceColors();
-            DocManager.Inst.AddSubscriber(remap);
-            var owner = EmbeddedHost.DialogOwner();
-            try {
-                DocManager.Inst.ExecuteCmd(new VoiceColorRemappingNotification(track.TrackNo, true));
-                HeadlessUi.Flush();
+        public void ASecondSingerChangeSupersedesTheFirstRemap() => WithRemaps(ColoredProject(), SoftAndStrong, owner => {
+            var other = new TestSinger("other", "cold", "warm");
+            TrackBarTest.WithInstalled(other, () => {
+                AskToRemap(0);
                 var first = OpenMapping(owner);
-                // Map "strong" onto "dark".
-                Assert.IsType<VoiceColorMappingViewModel>(first.DataContext).ColorMappings[1].SelectedIndex = 2;
+                MapSecondOnto(first, 2);
 
-                track.Singer = new TestSinger();
-                track.VoiceColorExp = new UExpressionDescriptor("voice color", Core.Format.Ustx.CLR, false, new[] { "warm", "cold" });
-                DocManager.Inst.ExecuteCmd(new VoiceColorRemappingNotification(track.TrackNo, true));
-                HeadlessUi.Flush();
+                DocManager.Inst.StartUndoGroup("test");
+                DocManager.Inst.ExecuteCmd(new TrackChangeSingerCommand(Current.Tracks[0].Id, other));
+                DocManager.Inst.EndUndoGroup();
+                AskToRemap(0);
                 Assert.False(first.IsVisible);
                 var second = OpenMapping(owner);
                 Assert.NotSame(first, second);
 
                 first.onFinish?.Invoke();
                 HeadlessUi.Flush();
-                Assert.Equal(1, phoneme.GetExpression(project, track, Core.Format.Ustx.CLR).Item1);
+                Assert.Equal(1, SungColor());
                 second.Close();
                 HeadlessUi.Flush();
-            } finally {
-                DocManager.Inst.RemoveSubscriber(remap);
-                DocManager.Inst.ExecuteCmd(new LoadProjectNotification(Core.Format.Ustx.Create()));
-                HeadlessUi.Flush();
-            }
+            });
         });
 
         // The piano roll stays usable while the remap of every track waits on a dialog, and an edit there is an undo
         // group of its own. The mapping accepted afterwards still applies, as an undo step of its own.
         [Fact]
-        public void AMappingAcceptedAfterAnEditStillApplies() => HeadlessUi.Run(() => {
-            MainWindowTest.InitCore();
-            var project = ColoredProject(out var track, out _, out var phoneme);
-            var remap = new EmbeddedHost.RemapVoiceColors();
-            DocManager.Inst.AddSubscriber(remap);
-            var owner = EmbeddedHost.DialogOwner();
-            try {
-                DocManager.Inst.ExecuteCmd(new VoiceColorRemappingNotification(-1, true));
-                HeadlessUi.Flush();
-                var dialog = OpenMapping(owner);
-                Assert.IsType<VoiceColorMappingViewModel>(dialog.DataContext).ColorMappings[1].SelectedIndex = 2;
+        public void AMappingAcceptedAfterAnEditStillApplies() => WithRemaps(ColoredProject(), SoftAndStrong, owner => {
+            AskToRemap(-1);
+            var dialog = OpenMapping(owner);
+            MapSecondOnto(dialog, 2);
 
-                DocManager.Inst.StartUndoGroup("test");
-                DocManager.Inst.ExecuteCmd(new RenameTrackCommand(project, track, "Renamed"));
-                DocManager.Inst.EndUndoGroup();
+            DocManager.Inst.StartUndoGroup("test");
+            DocManager.Inst.ExecuteCmd(new RenameTrackCommand(Current.Tracks[0].Id, "Renamed"));
+            DocManager.Inst.EndUndoGroup();
 
-                Accept(dialog);
-                Assert.Equal(2, phoneme.GetExpression(project, track, Core.Format.Ustx.CLR).Item1);
-                DocManager.Inst.Undo();
-                Assert.Equal(1, phoneme.GetExpression(project, track, Core.Format.Ustx.CLR).Item1);
-                Assert.Equal("Renamed", track.TrackName);
-            } finally {
-                DocManager.Inst.RemoveSubscriber(remap);
-                DocManager.Inst.ExecuteCmd(new LoadProjectNotification(Core.Format.Ustx.Create()));
-                HeadlessUi.Flush();
-            }
+            Accept(dialog);
+            Assert.Equal(2, SungColor());
+            DocManager.Inst.Undo();
+            Assert.Equal(1, SungColor());
+            Assert.Equal("Renamed", Current.Tracks[0].TrackName);
         });
 
         // Copying an imported vocal mode onto a voice color is an edit like any other: it marks a saved project
         // edited, so the application's save writes it, and Undo takes it back, so that it can be made again.
         [Fact]
-        public void AnAcceptedVocalModeMappingIsAnEdit() => HeadlessUi.Run(() => {
-            MainWindowTest.InitCore();
+        public void AnAcceptedVocalModeMappingIsAnEdit() {
             var project = Core.Format.Ustx.Create();
-            var part = AddPart(project, 0, 0, 2);
-            var whisper = new UExpressionDescriptor("Whisper", "whp", 0, 100, 0) { type = UExpressionType.Curve };
-            project.RegisterExpression(whisper);
-            var curve = new UCurve(whisper);
-            curve.xs.AddRange(new[] { 0, 480 });
-            curve.ys.AddRange(new[] { 20, 60 });
-            part.curves.Add(curve);
-            project.AfterLoad();
+            AddWhisper(project, AddPart(project, 0, 0, 2), 20, 60);
+            project.tracks[0].Singer = new ColoredSinger();
             project.Saved = true;
-            DocManager.Inst.ExecuteCmd(new LoadProjectNotification(project));
-            var track = project.tracks[0];
-            track.Singer = new ColoredSinger();
-            var remap = new EmbeddedHost.RemapVoiceColors();
-            DocManager.Inst.AddSubscriber(remap);
-            var owner = EmbeddedHost.DialogOwner();
-            try {
+            // The mode copied onto "breathy", the singer's second color, whose curve is cl02.
+            CurveDoc? Breathy() => ((VoicePartDoc)Current.Parts[0]).FindCurve("cl02");
+            WithRemaps(project, null, owner => {
                 Assert.True(DocManager.Inst.ChangesSaved);
-                DocManager.Inst.ExecuteCmd(new VoiceColorRemappingNotification(track.TrackNo, true));
-                HeadlessUi.Flush();
-                var dialog = OpenMapping(owner);
-                // Map "Whisper" onto "breathy", the singer's second color, whose curve is cl02.
-                Assert.IsType<VoiceColorMappingViewModel>(dialog.DataContext).ColorMappings[1].SelectedIndex = 1;
+                for (int i = 0; i < 2; ++i) {
+                    AskToRemap(0);
+                    var dialog = OpenMapping(owner);
+                    MapSecondOnto(dialog, 1);
+                    Accept(dialog);
+                    Assert.Equal(40, Breathy()?.Sample(240, 0));
+                    Assert.False(DocManager.Inst.ChangesSaved);
 
-                Accept(dialog);
-                var copy = Assert.Single(part.curves, c => c.abbr == "cl02");
-                Assert.Equal(40, copy.Sample(240));
-                Assert.False(DocManager.Inst.ChangesSaved);
-
-                DocManager.Inst.Undo();
-                Assert.DoesNotContain(part.curves, c => c.abbr == "cl02" && c.xs.Count > 0);
-                Assert.False(project.expressions.ContainsKey("cl02"));
-
-                // Undo leaves an empty cl02 curve, which the same mapping fills again.
-                DocManager.Inst.ExecuteCmd(new VoiceColorRemappingNotification(track.TrackNo, true));
-                HeadlessUi.Flush();
-                var again = OpenMapping(owner);
-                Assert.IsType<VoiceColorMappingViewModel>(again.DataContext).ColorMappings[1].SelectedIndex = 1;
-                Accept(again);
-                Assert.Equal(40, Assert.Single(part.curves, c => c.abbr == "cl02").Sample(240));
-            } finally {
-                DocManager.Inst.RemoveSubscriber(remap);
-                DocManager.Inst.ExecuteCmd(new LoadProjectNotification(Core.Format.Ustx.Create()));
-                HeadlessUi.Flush();
-            }
-        });
+                    DocManager.Inst.Undo();
+                    Assert.Null(Breathy());
+                    Assert.False(Current.TryGetExpression("cl02", out _));
+                }
+            });
+        }
 
         [Fact]
         public void PumpRunsTheJobsWaitingWhenItIsCalled() => HeadlessUi.Run(() => {

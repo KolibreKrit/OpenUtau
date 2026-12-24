@@ -2,11 +2,13 @@ using System;
 using System.IO;
 using System.Linq;
 using OpenUtau.App.Embedding;
+using OpenUtau.Core;
 using OpenUtau.Core.Format;
 using OpenUtau.Core.Ustx;
 using Xunit;
 
 namespace OpenUtau.Test.App {
+    [Collection(RenderSingletonCollection.Name)]
     public class EmbeddedImportTest : IDisposable {
         // A SynthV 2 project on one line, as SynthV writes it, with two tracks and a second tempo. The second track
         // sings a library group moved by a bar and transposed up a tone.

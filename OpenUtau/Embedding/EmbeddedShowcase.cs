@@ -13,17 +13,17 @@ using Avalonia.VisualTree;
 using Avalonia.Rendering.Composition;
 using OpenUtau.App.Controls;
 using OpenUtau.Core;
-using OpenUtau.Core.Ustx;
+using OpenUtau.Core.Doc;
 
 namespace OpenUtau.App.Embedding {
     public sealed class EmbeddedShowcase {
         readonly PianoRoll roll;
         readonly NotesCanvas canvas;
-        record PartSpan(UVoicePart Part, int First, int End);
+        record PartSpan(Guid Part, int First, int End);
         readonly List<PartSpan> partSpans = new();
         Control? frameOrigin;
         double drawnPlayheadX;
-        UVoicePart? part;
+        Guid? part;
         double tickWidth, tickOffset, trackHeight, trackOffset;
         bool active, showTips, showPhoneme, showWaveform, playheadWasVisible, highlightWasVisible, updating;
         Control? playheadLine, playheadHighlight;
@@ -78,11 +78,11 @@ namespace OpenUtau.App.Embedding {
         public void Begin(bool hideChrome) {
             if (active) return;
             var vm = roll.ViewModel.NotesViewModel;
-            part = vm.Part;
+            part = vm.PartId;
             partSpans.Clear();
-            foreach (var voice in DocManager.Inst.Project.parts.OfType<UVoicePart>().Where(p => p.notes.Count > 0))
-                partSpans.Add(new PartSpan(voice, voice.position + voice.notes.Min(n => n.position),
-                    voice.position + voice.notes.Max(n => n.End)));
+            foreach (var voice in DocManager.Inst.ProjectDoc.Parts.OfType<VoicePartDoc>().Where(p => p.Notes.Length > 0))
+                partSpans.Add(new PartSpan(voice.Id, voice.Position + voice.Notes.Min(n => n.Position),
+                    voice.Position + voice.Notes.Max(n => n.End)));
             showTips = vm.ShowTips;
             vm.ShowTips = false;
             tickWidth = vm.TickWidth;
@@ -170,10 +170,11 @@ namespace OpenUtau.App.Embedding {
         }
 
         double? Centre(int track, double left, double right) {
-            var axis = DocManager.Inst.Project.timeAxis;
-            var pitches = DocManager.Inst.Project.parts.OfType<UVoicePart>().Where(p => p.trackNo == track - 1)
-                .SelectMany(p => p.notes.Where(n => axis.TickPosToMsPos(p.position + n.End) / 1000 > left
-                    && axis.TickPosToMsPos(p.position + n.position) / 1000 < right).Select(n => n.tone)).ToList();
+            var project = DocManager.Inst.ProjectDoc;
+            var axis = project.TimeAxis;
+            var pitches = project.Parts.OfType<VoicePartDoc>().Where(p => p.TrackNo == track - 1)
+                .SelectMany(p => p.Notes.Where(n => axis.TickPosToMsPos(p.Position + n.End) / 1000 > left
+                    && axis.TickPosToMsPos(p.Position + n.Position) / 1000 < right).Select(n => n.Tone)).ToList();
             return pitches.Count > 0 ? (pitches.Min() + pitches.Max()) / 2.0 : null;
         }
 
@@ -200,12 +201,12 @@ namespace OpenUtau.App.Embedding {
                 if (Number(pair[0]) > seconds) break;
                 track = int.Parse(pair[1], CultureInfo.InvariantCulture);
             }
-            var project = DocManager.Inst.Project;
-            var axis = project.timeAxis;
+            var project = DocManager.Inst.ProjectDoc;
+            var axis = project.TimeAxis;
             int tick = axis.MsPosToTickPos(seconds * 1000);
             var vm = roll.ViewModel.NotesViewModel;
             vm.BeginHostFrame(axis.MsPosToNonExactTickPos(seconds * 1000));
-            var spans = partSpans.Where(p => p.Part.trackNo == track - 1).OrderBy(p => p.First).ToList();
+            var spans = partSpans.Where(p => project.TryGetPart(p.Part, out var voice) && voice.TrackNo == track - 1).OrderBy(p => p.First).ToList();
             if (spans.Count == 0 || vm.Bounds.Width <= 0) { vm.EndHostFrame(); return; }
             double pixels = vm.Bounds.Width * N("shown", 1);
             double width = Math.Max(1.2, pixels / 320), most = Math.Max(1.2, pixels / 240);
@@ -244,7 +245,7 @@ namespace OpenUtau.App.Embedding {
                 double bars = Get("zoom") == "1" && Get("chorus").Split(',', StringSplitOptions.RemoveEmptyEntries)
                     .Select(v => v.Split(':')).Any(v => seconds >= Number(v[0]) && seconds < Number(v[1])) ? 3 : 4;
                 double span = bars * N("bar", 2);
-                left = axis.TickPosToMsPos((vm.Part?.position ?? 0) + vm.TickOffset) / 1000;
+                left = axis.TickPosToMsPos((vm.CurrentPartDoc?.Position ?? 0) + vm.TickOffset) / 1000;
                 if (Get("scroll") == "smooth" && Get("still") != "1") left = seconds - span * 0.3;
                 else if (seconds < left || seconds >= left + span - 0.15) left = seconds - span * 0.05;
                 right = left + span;
@@ -254,11 +255,11 @@ namespace OpenUtau.App.Embedding {
             var shownPart = spans.FirstOrDefault(p => p.First <= tick && tick < p.End)
                 ?? spans.FirstOrDefault(p => p.First > tick && p.First < r)
                 ?? spans.LastOrDefault(p => p.First <= tick) ?? spans.First();
-            EmbeddedHost.ShowPartIn(roll, shownPart.Part, tick, false);
-            if (vm.Part == null) { vm.EndHostFrame(); return; }
+            EmbeddedHost.ShowPartIn(roll, project.TryGetVoicePart(shownPart.Part, out var showing) ? showing : null, tick, false);
+            if (vm.CurrentPartDoc is not { } open) { vm.EndHostFrame(); return; }
             if (Get("pitch") == "1" && centre.HasValue)
                 vm.TrackOffset = vm.TrackCount - 0.5 - centre.Value - N("middle", 0.5) * vm.ViewportTracks;
-            vm.SetHostViewport(pixels / Math.Max(1, r - l), l - vm.Part.position);
+            vm.SetHostViewport(pixels / Math.Max(1, r - l), l - open.Position);
             vm.EndHostFrame();
             playheadHighlight?.SetCurrentValue(Control.IsVisibleProperty, false);
         }
@@ -267,10 +268,10 @@ namespace OpenUtau.App.Embedding {
             var vm = roll.ViewModel.NotesViewModel;
             var canvas = roll.GetVisualDescendants().OfType<NotesCanvas>().First();
             var at = canvas.TranslatePoint(new Point(), origin) ?? new Point();
-            var axis = DocManager.Inst.Project.timeAxis;
-            double offset = (vm.Part?.position ?? 0) + vm.TickOffset;
+            var axis = DocManager.Inst.ProjectDoc.TimeAxis;
+            double offset = (vm.CurrentPartDoc?.Position ?? 0) + vm.TickOffset;
             return JsonSerializer.Serialize(new {
-                track = (vm.Part?.trackNo ?? 0) + 1,
+                track = (vm.CurrentPartDoc?.TrackNo ?? 0) + 1,
                 left = axis.TickPosToMsPos(offset) / 1000,
                 right = axis.TickPosToMsPos(offset + vm.ViewportTicks) / 1000,
                 low = vm.PointToToneDouble(new Point(0, vm.Bounds.Height)),
@@ -302,8 +303,8 @@ namespace OpenUtau.App.Embedding {
             foreach (var restore in restoreChrome) restore();
             restoreChrome.Clear();
             var vm = roll.ViewModel.NotesViewModel;
-            if (part != null && DocManager.Inst.Project.parts.Contains(part) && vm.Part != part) {
-                DocManager.Inst.ExecuteCmd(new LoadPartNotification(part, DocManager.Inst.Project, part.position));
+            if (part is Guid id && vm.PartId != id && DocManager.Inst.ProjectDoc.TryGetVoicePart(id, out var shown)) {
+                DocManager.Inst.ExecuteCmd(new LoadPartNotification(id, shown.Position));
                 roll.AttachExpressions();
             }
             vm.ShowTips = showTips;

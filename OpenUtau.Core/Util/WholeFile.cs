@@ -5,20 +5,26 @@ using System.Text;
 
 namespace OpenUtau.Core.Util {
     /// <summary>
-    /// Writes text files so that a crash, a kill or a failed write leaves the file as it was or whole, never cut off.
+    /// Writes files so that a crash, a kill or a failed write leaves the file as it was or whole, never cut off.
     /// </summary>
     public static class WholeFile {
         /// <summary>
-        /// Writes <paramref name="text"/> to <paramref name="path"/> as UTF-8 with a byte order mark, as
-        /// <see cref="File.WriteAllText(string, string?, Encoding)"/> with <see cref="Encoding.UTF8"/> does. The text
-        /// goes to a new file beside it, named with <paramref name="suffix"/> in place of anything left there, which
+        /// Writes <paramref name="text"/> to <paramref name="path"/> as UTF-8, as
+        /// <see cref="Write(string, byte[], string, bool)"/> does.
+        /// </summary>
+        public static void Write(string path, string text, string suffix = ".saving", bool replace = true) {
+            Write(path, new UTF8Encoding(false).GetBytes(text), suffix, replace);
+        }
+
+        /// <summary>
+        /// Writes <paramref name="bytes"/> to <paramref name="path"/>. They go to a new file beside it, named with <paramref name="suffix"/> in place of anything left there, which
         /// is then renamed over it. A folder where no file can be made refuses the write.
         /// <para>Unless <paramref name="replace"/>, a path that exists is refused. Otherwise a file there is replaced
         /// as writing it in place would: a file that can't be written is refused, a symbolic link stays a link and
         /// the file it opens is written, and on macOS and Linux the file keeps its permissions. Other metadata, such
         /// as access control lists, comes from the new file.</para>
         /// </summary>
-        public static void Write(string path, string text, string suffix = ".saving", bool replace = true) {
+        public static void Write(string path, byte[] bytes, string suffix = ".saving", bool replace = true) {
             string target = replace ? Opened(path) : path;
             bool exists = replace && File.Exists(target);
             var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
@@ -34,9 +40,7 @@ namespace OpenUtau.Core.Util {
             File.Delete(partial);
             try {
                 using (var stream = new FileStream(partial, options)) {
-                    using var writer = new StreamWriter(stream, Encoding.UTF8, leaveOpen: true);
-                    writer.Write(text);
-                    writer.Flush();
+                    stream.Write(bytes);
                     stream.Flush(flushToDisk: true);
                 }
                 if (options.UnixCreateMode is UnixFileMode mode && !OperatingSystem.IsWindows()) {

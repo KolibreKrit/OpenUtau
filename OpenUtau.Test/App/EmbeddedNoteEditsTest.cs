@@ -1,10 +1,16 @@
+using System;
 using System.Linq;
 using System.Text.Json;
 using OpenUtau.App.Embedding;
+using OpenUtau.Core;
+using OpenUtau.Core.Doc;
 using OpenUtau.Core.Ustx;
 using Xunit;
 namespace OpenUtau.Test.App {
+    [Collection(RenderSingletonCollection.Name)]
     public class EmbeddedNoteEditsTest {
+        static ProjectDoc Doc(UProject project) => MutableProjectBridge.FromMutable(project);
+
         [Fact]
         public void OffsetCommandsFindEachPhonemesFirstNoteByItsStart() {
             var project = OpenUtau.Core.Format.Ustx.Create();
@@ -12,12 +18,13 @@ namespace OpenUtau.Test.App {
             var note = project.CreateNote(60, 480, 480);
             part.notes.Add(note);
             project.parts.Add(part);
-            var commands = EmbeddedNoteEdits.OffsetCommands(project, "{\"track\":0,\"phonemes\":[{\"note\":1440,\"index\":1,\"offset\":-30}]}");
+            var doc = Doc(project);
+            var commands = EmbeddedNoteEdits.OffsetCommands(doc, "{\"track\":0,\"phonemes\":[{\"note\":1440,\"index\":1,\"offset\":-30}]}");
             Assert.NotNull(commands);
-            commands!.ForEach(command => command.Execute());
-            Assert.Equal(-30, note.GetPhonemeOverride(1).offset);
-            commands.ForEach(command => command.Unexecute());
-            Assert.Null(note.GetPhonemeOverride(1).offset);
+            var moved = commands!.Aggregate(doc, (project, command) => command.Reduce(project));
+            Assert.True(moved.TryGetVoicePart(part.Id, out var after));
+            var phoneme = Assert.Single(after!.FindNote(note.Id)!.PhonemeOverrides);
+            Assert.Equal((1, -30), (phoneme.Index, phoneme.Offset));
         }
 
         [Theory]
@@ -31,7 +38,7 @@ namespace OpenUtau.Test.App {
             var part = new UVoicePart { trackNo = 0, position = 960 };
             part.notes.Add(project.CreateNote(60, 480, 480));
             project.parts.Add(part);
-            Assert.Null(EmbeddedNoteEdits.OffsetCommands(project, request));
+            Assert.Null(EmbeddedNoteEdits.OffsetCommands(Doc(project), request));
         }
 
         [Fact]
@@ -48,10 +55,24 @@ namespace OpenUtau.Test.App {
                 return read.RootElement.GetProperty("notes").EnumerateArray()
                     .Select(n => n.TryGetProperty("state", out var state) ? state.GetString() : null).ToArray();
             }
-            Assert.Equal(new string?[] { null, null }, states(EmbeddedNoteEdits.Snapshot(project)));
-            var asked = states(EmbeddedNoteEdits.Snapshot(project, statesOf: 1));
+            Assert.Equal(new string?[] { null, null }, states(EmbeddedNoteEdits.Snapshot(Doc(project))));
+            var asked = states(EmbeddedNoteEdits.Snapshot(Doc(project), statesOf: 1));
             Assert.Null(asked[0]);
             Assert.Contains("tone: 60", asked[1]);
+        }
+
+        [Fact]
+        public void ANotesStateLeavesOutItsIdSoACopyReadsAsTheSame() {
+            string?[] states = Enumerable.Range(0, 2).Select(_ => {
+                var project = OpenUtau.Core.Format.Ustx.Create();
+                var part = new UVoicePart { trackNo = 0, position = 0 };
+                part.notes.Add(project.CreateNote(60, 0, 480));
+                project.parts.Add(part);
+                using var read = JsonDocument.Parse(EmbeddedNoteEdits.Snapshot(Doc(project), statesOf: 0));
+                return read.RootElement.GetProperty("notes")[0].GetProperty("state").GetString();
+            }).ToArray();
+            Assert.Equal(states[0], states[1]);
+            Assert.StartsWith("position: 0", states[0]);
         }
 
         [Fact]
@@ -72,8 +93,8 @@ namespace OpenUtau.Test.App {
                 using var read = JsonDocument.Parse(snapshot);
                 return read.RootElement.GetProperty("references").EnumerateArray().Select(r => r.Clone()).ToArray();
             }
-            Assert.All(references(EmbeddedNoteEdits.Snapshot(project)), r => Assert.False(r.TryGetProperty("pitch", out _)));
-            var asked = references(EmbeddedNoteEdits.Snapshot(project, statesOf: 1));
+            Assert.All(references(EmbeddedNoteEdits.Snapshot(Doc(project))), r => Assert.False(r.TryGetProperty("pitch", out _)));
+            var asked = references(EmbeddedNoteEdits.Snapshot(Doc(project), statesOf: 1));
             Assert.False(asked[0].TryGetProperty("pitch", out _));
             int[] numbers(JsonElement r, string name) => r.GetProperty("pitch").GetProperty(name).EnumerateArray().Select(n => n.GetInt32()).ToArray();
             Assert.Equal(new[] { 0, 5 }, numbers(asked[1], "xs"));
@@ -82,14 +103,21 @@ namespace OpenUtau.Test.App {
             Assert.Empty(numbers(asked[2], "ys"));
         }
 
+        // Marks the project's parts as an import does.
+        static void Mark(UProject project) {
+            foreach (var (part, marked) in project.parts.Zip(EmbeddedNoteEdits.MarkPitch(Doc(project)).Parts)) {
+                ((UVoicePart)part).hostPitch = ((VoicePartDoc)marked).HostPitch;
+            }
+        }
+
         internal static bool[] Drawn(UProject project, int track) {
-            using var read = JsonDocument.Parse(EmbeddedNoteEdits.Snapshot(project, statesOf: track));
+            using var read = JsonDocument.Parse(EmbeddedNoteEdits.Snapshot(Doc(project), statesOf: track));
             return read.RootElement.GetProperty("references").EnumerateArray().Where(r => r.GetProperty("track").GetInt32() == track)
                 .Select(r => r.GetProperty("pitch").GetProperty("drawn").GetBoolean()).ToArray();
         }
 
         internal static bool[] Tuned(UProject project, int track) {
-            using var read = JsonDocument.Parse(EmbeddedNoteEdits.Snapshot(project, statesOf: track));
+            using var read = JsonDocument.Parse(EmbeddedNoteEdits.Snapshot(Doc(project), statesOf: track));
             return read.RootElement.GetProperty("notes").EnumerateArray().Where(n => n.GetProperty("track").GetInt32() == track)
                 .Select(n => n.GetProperty("tuned").GetBoolean()).ToArray();
         }
@@ -104,7 +132,7 @@ namespace OpenUtau.Test.App {
             part.curves.Add(curve);
             project.parts.Add(part);
             Assert.Equal(new[] { true }, Drawn(project, 0));
-            EmbeddedNoteEdits.MarkPitch(project);
+            Mark(project);
             Assert.Equal(new[] { false }, Drawn(project, 0));
             curve.ys[1] = -4;
             Assert.Equal(new[] { true }, Drawn(project, 0));
@@ -148,7 +176,7 @@ namespace OpenUtau.Test.App {
             part.notes.Add(new UNote { position = 480, duration = 240, tone = 64, lyric = "hold" });
             part.notes.Add(new UNote { position = 960, duration = 480, tone = 67, lyric = "on" });
             project.parts.Add(part);
-            using var read = JsonDocument.Parse(EmbeddedNoteEdits.Read(project, 0, 2400, 2880));
+            using var read = JsonDocument.Parse(EmbeddedNoteEdits.Read(Doc(project), 0, 2400, 2880));
             var notes = read.RootElement;
             Assert.Equal(1, notes.GetArrayLength());
             Assert.Equal("hold", notes[0].GetProperty("lyric").GetString());

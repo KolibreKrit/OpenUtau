@@ -30,15 +30,19 @@ namespace OpenUtau.UiTest {
         // What SplashWindow.Start does before showing the main window, minus audio. The splash itself
         // can't run headless: it waits for screens, which the headless platform doesn't report.
         internal static void InitCore() {
+            // EmbeddedHostTest turns these off for its own tests.
+            DocManager.Inst.KeepsHistoryFiles = true;
             if (coreInitialized) {
                 return;
             }
             coreInitialized = true;
+            System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
             UpdaterDialog.CheckForUpdateEnabled = false;
             ToolsManager.Inst.Initialize();
             SingerManager.Inst.Initialize();
-            DocManager.Inst.Initialize(Thread.CurrentThread, TaskScheduler.FromCurrentSynchronizationContext());
-            DocManager.Inst.PostOnUIThread = action => Avalonia.Threading.Dispatcher.UIThread.Post(action);
+            DocManager.Inst.Initialize(
+                Thread.CurrentThread,
+                action => Avalonia.Threading.Dispatcher.UIThread.Post(action));
             DocManager.Inst.AddSubscriber(HeadlessUi.Errors);
         }
 
@@ -75,6 +79,23 @@ namespace OpenUtau.UiTest {
                 DocManager.Inst.RemoveSubscriber(viewModel.TracksViewModel);
                 DocManager.Inst.RemoveSubscriber(viewModel.PlaybackViewModel);
             }
+        }
+
+        // Runs the UI until the condition holds, as a save finishes on another thread.
+        static void WaitUntil(Func<bool> done) {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            HeadlessUi.Flush();
+            while (!done()) {
+                Assert.True(clock.Elapsed < TimeSpan.FromSeconds(20), "Timed out");
+                Thread.Sleep(5);
+                HeadlessUi.Flush();
+            }
+        }
+
+        static bool Finish(Task<bool> task) {
+            WaitUntil(() => task.IsCompleted);
+            HeadlessUi.Flush();
+            return task.GetAwaiter().GetResult();
         }
 
         static void AssertHasSize(Control? control) {
@@ -125,7 +146,7 @@ namespace OpenUtau.UiTest {
                 Click(window, FindButtonWithText(window, "welcome.new"));
 
                 Assert.Equal(1, ViewModelOf(window).Page);
-                var trackCount = DocManager.Inst.Project.tracks.Count;
+                var trackCount = DocManager.Inst.ProjectDoc.Tracks.Length;
                 Assert.True(trackCount > 0);
                 // One header per track in the new project.
                 var headers = window.GetVisualDescendants().OfType<TrackHeader>().ToList();
@@ -150,17 +171,16 @@ namespace OpenUtau.UiTest {
                 WithMainWindow(nameof(FailedSaveAsLeavesTheProjectWhereItWas), window => {
                     var viewModel = ViewModelOf(window);
                     Click(window, FindButtonWithText(window, "welcome.new"));
-                    Assert.True(viewModel.SaveProject(savedPath));
-                    var project = DocManager.Inst.Project;
+                    Assert.True(Finish(viewModel.SaveProjectAsync(savedPath)));
                     DocManager.Inst.StartUndoGroup();
-                    DocManager.Inst.ExecuteCmd(new RenameTrackCommand(project, project.tracks[0], "Renamed"));
+                    DocManager.Inst.ExecuteCmd(new RenameTrackCommand(DocManager.Inst.ProjectDoc.Tracks[0].Id, "Renamed"));
                     DocManager.Inst.EndUndoGroup();
                     HeadlessUi.Flush();
                     var title = viewModel.Title;
                     Assert.StartsWith("*", title);
 
                     // What Save As does once a file is picked.
-                    Assert.False(viewModel.SaveProject(lockedPath));
+                    Assert.False(Finish(viewModel.SaveProjectAsync(lockedPath)));
                     HeadlessUi.Flush();
 
                     Assert.Equal(title, viewModel.Title);
@@ -174,9 +194,7 @@ namespace OpenUtau.UiTest {
 
                     // Save writes the file the project came from.
                     File.Delete(savedPath);
-                    var save = window.Save();
-                    HeadlessUi.Flush();
-                    Assert.True(save.IsCompletedSuccessfully && save.Result);
+                    Assert.True(Finish(window.Save()));
                     Assert.True(File.Exists(savedPath));
                     Assert.Equal(title.Substring(1), viewModel.Title);
                 });
@@ -198,10 +216,9 @@ namespace OpenUtau.UiTest {
                 WithMainWindow(nameof(ClosingStaysOpenWhenTheSaveFails), window => {
                     var viewModel = ViewModelOf(window);
                     Click(window, FindButtonWithText(window, "welcome.new"));
-                    Assert.True(viewModel.SaveProject(savedPath));
-                    var project = DocManager.Inst.Project;
+                    Assert.True(Finish(viewModel.SaveProjectAsync(savedPath)));
                     DocManager.Inst.StartUndoGroup();
-                    DocManager.Inst.ExecuteCmd(new RenameTrackCommand(project, project.tracks[0], "Renamed"));
+                    DocManager.Inst.ExecuteCmd(new RenameTrackCommand(DocManager.Inst.ProjectDoc.Tracks[0].Id, "Renamed"));
                     DocManager.Inst.EndUndoGroup();
                     File.SetAttributes(savedPath, FileAttributes.ReadOnly);
 
@@ -211,7 +228,7 @@ namespace OpenUtau.UiTest {
                     var ask = Assert.Single(window.OwnedWindows.OfType<MessageBox>());
                     var yes = FindButtonWithText(ask, "button.yes");
                     yes.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
-                    HeadlessUi.Flush();
+                    WaitUntil(() => window.OwnedWindows.OfType<MessageBox>().Any(box => box != ask));
 
                     // The save failed: the error shows, and the window and its changes stay.
                     var errorBox = Assert.Single(window.OwnedWindows.OfType<MessageBox>());
@@ -223,7 +240,7 @@ namespace OpenUtau.UiTest {
                     HeadlessUi.Errors.Clear();
 
                     File.SetAttributes(savedPath, FileAttributes.Normal);
-                    Assert.True(viewModel.SaveProject());
+                    Assert.True(Finish(viewModel.SaveProjectAsync()));
                 });
             } finally {
                 Preferences.Default.RecentFiles = recentFiles;

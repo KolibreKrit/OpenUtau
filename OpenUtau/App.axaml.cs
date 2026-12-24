@@ -171,7 +171,6 @@ namespace OpenUtau.App {
             }
             var light = (IResourceDictionary) Current.Resources["themes-light"]!;
             var dark = (IResourceDictionary) Current.Resources["themes-dark"]!;
-            var custom = (IResourceDictionary) Current.Resources["themes-custom"]!;
             if (HostTheme is { } host) {
                 ApplyTheme(host.Dark ? dark : light);
                 foreach (var (name, color) in host.Colors) {
@@ -194,7 +193,6 @@ namespace OpenUtau.App {
                     Current.Resources["ThemeTransparencyLevelHint"] = CustomTheme.ParseTransparency("Transparent");
                     break;
                 default:
-                    ApplyTheme(custom);
                     CustomTheme.ApplyTheme(Core.Util.Preferences.Default.ThemeName);
                     if (CustomTheme.Default.IsDarkMode == true) {
                         Current.RequestedThemeVariant = ThemeVariant.Dark;

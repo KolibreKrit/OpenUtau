@@ -7,7 +7,7 @@ using System.Text.Json;
 using Avalonia.Threading;
 using OpenUtau.Core;
 using OpenUtau.Core.DawIntegration;
-using OpenUtau.Core.Ustx;
+using OpenUtau.Core.Doc;
 using Serilog;
 
 namespace OpenUtau.App.Embedding {
@@ -36,13 +36,20 @@ namespace OpenUtau.App.Embedding {
         static DateTime songSentAt = DateTime.MinValue;
         static string? lastSent;
         // The last audio each part rendered, which the snapshot names, marked outdated, while it renders again.
-        static readonly Dictionary<UVoicePart, DawAudio.PartAudio> rendered = new();
+        static readonly Dictionary<Guid, DawAudio.PartAudio> rendered = new();
         // The audio the last snapshot named, by hash, which ReadAudio may be asked for from any thread.
         static readonly object namedLock = new();
         static Dictionary<string, DawAudio.PartAudio> named = new();
 
         sealed class Subscriber : ICmdSubscriber {
+            readonly EditWatch edits = new();
+
             public void OnNext(UCommand cmd, bool isUndo) {
+                bool edited = edits.Edited(cmd);
+                if (edited) {
+                    documentChanged = true;
+                    renderFailed = false;
+                }
                 switch (cmd) {
                     case LoadProjectNotification:
                         rendered.Clear();
@@ -60,18 +67,19 @@ namespace OpenUtau.App.Embedding {
                     case SoloTrackNotification:
                         documentChanged = true;
                         break;
-                    case PartRenderedNotification:
                     case PhonemizedNotification:
+                        // OpenUtau starts a pass for them, as the one its edit started left the part out.
+                        if (Core.Util.Preferences.Default.PreRender && !DocManager.Inst.HasOpenUndoGroup) {
+                            renderFailed = false;
+                        }
+                        break;
+                    case PartRenderedNotification:
                     case WaveformReadyNotification:
                     case SaveProjectNotification:
                         break;
-                    case UNotification:
+                    case UNotification when !edited:
                         // Play position, selection and progress change nothing the snapshot holds.
                         return;
-                    default:
-                        documentChanged = true;
-                        renderFailed = false;
-                        break;
                 }
                 Schedule();
             }
@@ -121,7 +129,7 @@ namespace OpenUtau.App.Embedding {
             try {
                 // An edit OpenUtau validates later would leave its part looking up to date until then.
                 DocManager.Inst.FlushValidation();
-                (json, waiting) = Snapshot(DocManager.Inst.Project, documentChanged);
+                (json, waiting) = Snapshot(DocManager.Inst.ProjectDoc, documentChanged);
             } catch (Exception e) {
                 Log.Error(e, "Embedded OpenUtau couldn't read its parts");
                 return;
@@ -146,11 +154,11 @@ namespace OpenUtau.App.Embedding {
 
         /// <summary>The snapshot <see cref="EmbeddedHost.SetMix"/> describes, and how many parts wait for a render:
         /// those it counts as rendering, or as failed if a failed render pass left them.</summary>
-        public static (string json, int waiting) Snapshot(UProject project, bool withSong) {
+        public static (string json, int waiting) Snapshot(ProjectDoc project, bool withSong) {
             var planner = PlaybackManager.Inst.MixPlanner;
             var now = new Dictionary<string, DawAudio.PartAudio>();
-            var parts = project.parts.OfType<UVoicePart>().OrderBy(p => p.trackNo).ThenBy(p => p.position).ToList();
-            foreach (var gone in rendered.Keys.Except(parts).ToList()) {
+            var parts = project.Parts.OfType<VoicePartDoc>().OrderBy(p => p.TrackNo).ThenBy(p => p.Position).ToList();
+            foreach (var gone in rendered.Keys.Except(parts.Select(p => p.Id)).ToList()) {
                 rendered.Remove(gone);
             }
             int rendering = 0;
@@ -167,11 +175,11 @@ namespace OpenUtau.App.Embedding {
                     WriteSong(json, project);
                 }
                 json.WriteStartArray("tracks");
-                foreach (var track in project.tracks) {
+                foreach (var track in project.Tracks) {
                     json.WriteStartObject();
                     json.WriteString("name", track.TrackName);
-                    json.WriteString("singer", track.Singer?.Found == true ? track.Singer.Name : string.Empty);
-                    json.WriteString("engine", track.RendererSettings.renderer ?? string.Empty);
+                    json.WriteString("singer", EmbeddedNotes.InstalledSinger(track)?.Name ?? string.Empty);
+                    json.WriteString("engine", Core.Render.Renderers.GetRendererName(track) ?? string.Empty);
                     json.WriteNumber("volume", track.Volume);
                     json.WriteNumber("pan", track.Pan);
                     json.WriteBoolean("muted", track.Muted);
@@ -180,29 +188,29 @@ namespace OpenUtau.App.Embedding {
                 json.WriteEndArray();
                 json.WriteStartArray("parts");
                 foreach (var part in parts) {
-                    if (part.notes.Count == 0) {
-                        rendered.Remove(part);
+                    if (part.Notes.Length == 0) {
+                        rendered.Remove(part.Id);
                         continue;
                     }
                     var audio = DawAudio.ReadPart(project, part, planner);
                     bool outdated = false;
                     if (audio.State == DawAudio.PartState.Ready) {
-                        rendered[part] = audio;
+                        rendered[part.Id] = audio;
                     } else if (audio.State == DawAudio.PartState.Silent) {
-                        rendered.Remove(part);
+                        rendered.Remove(part.Id);
                     } else {
                         ++rendering;
                         outdated = true;
                     }
-                    if (!rendered.TryGetValue(part, out var heard)) {
+                    if (!rendered.TryGetValue(part.Id, out var heard)) {
                         continue;
                     }
                     var hash = DawAudio.FormatHash(heard.Key);
                     now[hash] = heard;
                     json.WriteStartObject();
-                    json.WriteNumber("trackNo", part.trackNo);
-                    json.WriteNumber("startMs", project.timeAxis.TickPosToMsPos(part.position));
-                    json.WriteNumber("endMs", project.timeAxis.TickPosToMsPos(part.End));
+                    json.WriteNumber("trackNo", part.TrackNo);
+                    json.WriteNumber("startMs", project.TimeAxis.TickPosToMsPos(part.Position));
+                    json.WriteNumber("endMs", project.TimeAxis.TickPosToMsPos(part.End));
                     json.WriteString("audioHash", hash);
                     // Once it renders again it loses this, even with the same audio, so the snapshot changes.
                     if (outdated) {
@@ -224,48 +232,48 @@ namespace OpenUtau.App.Embedding {
         /// <summary>The <c>song</c> <see cref="EmbeddedHost.SetMix"/> describes. It holds only what the application
         /// reads, as writing the whole USTX here takes over a second for a long project and would hold up the window
         /// after each edit.</summary>
-        static void WriteSong(Utf8JsonWriter json, UProject project) {
+        static void WriteSong(Utf8JsonWriter json, ProjectDoc project) {
             json.WriteStartObject("song");
             json.WriteStartArray("tempos");
-            foreach (var tempo in project.tempos) {
+            foreach (var tempo in project.TimeAxis.Tempos) {
                 json.WriteStartObject();
-                json.WriteNumber("position", tempo.position);
-                json.WriteNumber("bpm", tempo.bpm);
+                json.WriteNumber("position", tempo.Position);
+                json.WriteNumber("bpm", tempo.Bpm);
                 json.WriteEndObject();
             }
             json.WriteEndArray();
             json.WriteStartArray("timeSignatures");
-            foreach (var signature in project.timeSignatures) {
+            foreach (var signature in project.TimeAxis.TimeSignatures) {
                 json.WriteStartObject();
-                json.WriteNumber("barPosition", signature.barPosition);
-                json.WriteNumber("beatPerBar", signature.beatPerBar);
-                json.WriteNumber("beatUnit", signature.beatUnit);
+                json.WriteNumber("barPosition", signature.BarPosition);
+                json.WriteNumber("beatPerBar", signature.BeatPerBar);
+                json.WriteNumber("beatUnit", signature.BeatUnit);
                 json.WriteEndObject();
             }
             json.WriteEndArray();
             json.WriteStartArray("tracks");
-            foreach (var track in project.tracks) {
+            foreach (var track in project.Tracks) {
                 json.WriteStartObject();
                 json.WriteString("name", track.TrackName);
-                // A singer that isn't installed has no ID, and the track keeps the one its file named.
-                json.WriteString("singer", track.Singer?.Id ?? track.singer ?? string.Empty);
+                // The track keeps the ID its file named when that singer isn't installed.
+                json.WriteString("singer", track.SingerId ?? string.Empty);
                 json.WriteEndObject();
             }
             json.WriteEndArray();
             json.WriteStartArray("parts");
-            foreach (var part in project.parts.OfType<UVoicePart>().OrderBy(p => p.trackNo).ThenBy(p => p.position)) {
+            foreach (var part in project.Parts.OfType<VoicePartDoc>().OrderBy(p => p.TrackNo).ThenBy(p => p.Position)) {
                 json.WriteStartObject();
-                json.WriteString("name", part.name);
-                json.WriteNumber("trackNo", part.trackNo);
-                json.WriteNumber("position", part.position);
+                json.WriteString("name", part.Name);
+                json.WriteNumber("trackNo", part.TrackNo);
+                json.WriteNumber("position", part.Position);
                 json.WriteNumber("duration", part.Duration);
                 json.WriteStartArray("notes");
-                foreach (var note in part.notes) {
+                foreach (var note in part.Notes) {
                     json.WriteStartObject();
-                    json.WriteNumber("position", note.position);
-                    json.WriteNumber("duration", note.duration);
-                    json.WriteNumber("tone", note.tone);
-                    json.WriteString("lyric", note.lyric);
+                    json.WriteNumber("position", note.Position);
+                    json.WriteNumber("duration", note.Duration);
+                    json.WriteNumber("tone", note.Tone);
+                    json.WriteString("lyric", note.Lyric);
                     json.WriteEndObject();
                 }
                 json.WriteEndArray();

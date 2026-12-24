@@ -1,23 +1,24 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Threading;
+using System.Linq;
+using OpenUtau.Core.Doc;
 using OpenUtau.Core.Ustx;
 using OpenUtau.Core.Util;
 using Xunit;
 
 namespace OpenUtau.Core {
     /// <summary>
-    /// Saves run through <see cref="DocManager"/>, as File > Save and Save As run them. A folder
-    /// that doesn't exist stands in for one that can't be written to.
+    /// An embedding host's saves, which <see cref="DocManager.SaveProject"/> finishes before it returns. A folder that
+    /// doesn't exist stands in for one that can't be written to.
     /// </summary>
     [Collection(RenderSingletonCollection.Name)]
     public class SaveProjectTest : IDisposable {
         readonly string directory;
         readonly string savedPath;
         readonly string unwritablePath;
-        readonly Thread previousMainThread;
-        readonly UProject previousProject;
+        readonly ProjectDoc previousProject;
+        readonly bool previousHistory = DocManager.Inst.KeepsHistoryFiles;
         readonly string previousRecoveryPath;
         readonly Recorder recorder = new Recorder();
 
@@ -26,31 +27,23 @@ namespace OpenUtau.Core {
             public void OnNext(UCommand cmd, bool isUndo) => Commands.Add(cmd);
         }
 
-        sealed class Edit : UCommand {
-            public override void Execute() { }
-            public override void Unexecute() { }
-            public override string ToString() => "edit";
-        }
-
         public SaveProjectTest() {
             directory = Path.Combine(Path.GetTempPath(), "OpenUtauSaveTest", Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(directory);
             savedPath = Path.Combine(directory, "song.ustx");
             unwritablePath = Path.Combine(directory, "missing", "renamed.ustx");
-            previousMainThread = DocManager.Inst.TakeMainThreadForTest(Thread.CurrentThread);
-            previousProject = DocManager.Inst.Project;
+            previousProject = DocManager.Inst.ProjectDoc;
             previousRecoveryPath = Preferences.Default.RecoveryPath;
-            Execute(new LoadProjectNotification(Format.Ustx.Create()));
+            DocManager.Inst.KeepsHistoryFiles = false;
+            DocManager.Inst.ExecuteCmd(new LoadProjectNotification(MutableProjectBridge.FromMutable(Format.Ustx.Create())));
             DocManager.Inst.AddSubscriber(recorder);
         }
 
         public void Dispose() {
             DocManager.Inst.RemoveSubscriber(recorder);
-            Execute(new LoadProjectNotification(previousProject));
-            DocManager.Inst.TakeMainThreadForTest(previousMainThread);
-            // A save that works clears the recovery file OpenUtau offers at startup, and autosave sets it.
+            DocManager.Inst.ExecuteCmd(new LoadProjectNotification(previousProject));
+            DocManager.Inst.KeepsHistoryFiles = previousHistory;
             Preferences.Default.RecoveryPath = previousRecoveryPath;
-            Preferences.Save();
             try {
                 Directory.Delete(directory, recursive: true);
             } catch (Exception) {
@@ -58,27 +51,12 @@ namespace OpenUtau.Core {
             }
         }
 
-        /// <summary>Runs a command as the UI thread does, inline on this thread.</summary>
-        static void Execute(UCommand cmd) {
-            DocManager.Inst.TakeMainThreadForTest(Thread.CurrentThread);
-            DocManager.Inst.ExecuteCmd(cmd);
-        }
-
         /// <summary>Save As with a path, or Save with an empty one. True if the file was written.</summary>
-        static bool Save(string path) {
-            var save = new SaveProjectNotification(path);
-            Execute(save);
-            return save.Saved;
-        }
+        static bool Save(string path) => DocManager.Inst.SaveProject(path);
 
-        static void MakeEdit() {
-            DocManager.Inst.TakeMainThreadForTest(Thread.CurrentThread);
-            DocManager.Inst.StartUndoGroup();
-            DocManager.Inst.ExecuteCmd(new Edit());
-            DocManager.Inst.EndUndoGroup();
-        }
+        static void MakeEdit(string? name = null) => DocManager.Inst.ExecuteDocEdit(project => project with { Name = name ?? project.Name + " edited" });
 
-        static UProject Project => DocManager.Inst.Project;
+        static ProjectDoc Project => DocManager.Inst.ProjectDoc;
 
         bool SaveWasPublished => recorder.Commands.Exists(cmd => cmd is SaveProjectNotification);
 
@@ -165,10 +143,9 @@ namespace OpenUtau.Core {
         [Fact]
         public void SaveLeavesTheLastSaveWholeUntilTheNewOneIsInPlace() {
             Assert.SkipWhen(OperatingSystem.IsWindows(), "Windows can't rename over a file that is open.");
-            Project.name = "first";
+            MakeEdit("first");
             Save(savedPath);
-            Project.name = "second";
-            MakeEdit();
+            MakeEdit("second");
 
             using (var before = new FileStream(savedPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
                 Assert.True(Save(""));
@@ -176,29 +153,28 @@ namespace OpenUtau.Core {
                 using var reader = new StreamReader(before);
                 Assert.Equal("first", new Yaml().Deserialize<UProject>(reader.ReadToEnd()).name);
             }
-            Assert.Equal("second", Format.Ustx.Read(savedPath).name);
+            Assert.Equal("second", Format.Ustx.Load(savedPath).name);
             Assert.Equal(new[] { savedPath }, Directory.GetFileSystemEntries(directory));
         }
 
         [Fact]
         public void ReadOnlyProjectStopsTheSaveAndKeepsItsChanges() {
-            Project.name = "first";
+            MakeEdit("first");
             Save(savedPath);
-            Project.name = "second";
-            MakeEdit();
+            MakeEdit("second");
             File.SetAttributes(savedPath, FileAttributes.ReadOnly);
             recorder.Commands.Clear();
 
             Assert.False(Save(""));
 
-            Assert.Equal("first", Format.Ustx.Read(savedPath).name);
+            Assert.Equal("first", Format.Ustx.Load(savedPath).name);
             Assert.False(DocManager.Inst.ChangesSaved);
             Assert.Contains(recorder.Commands, cmd => cmd is ErrorMessageNotification);
             Assert.False(SaveWasPublished);
 
             File.SetAttributes(savedPath, FileAttributes.Normal);
             Assert.True(Save(""));
-            Assert.Equal("second", Format.Ustx.Read(savedPath).name);
+            Assert.Equal("second", Format.Ustx.Load(savedPath).name);
         }
 
         [Fact]
@@ -207,30 +183,50 @@ namespace OpenUtau.Core {
             var target = Path.Combine(directory, "real.ustx");
             File.WriteAllText(target, string.Empty);
             File.CreateSymbolicLink(savedPath, target);
-            Project.name = "linked";
+            MakeEdit("linked");
 
             Assert.True(Save(savedPath));
 
             Assert.Equal(target, new FileInfo(savedPath).LinkTarget);
-            Assert.Equal("linked", Format.Ustx.Read(target).name);
+            Assert.Equal("linked", Format.Ustx.Load(target).name);
         }
 
         [Fact]
-        public void AutosaveAfterAFailedSaveAsGoesNextToTheProject() {
+        public void ASaveAsKeepsUndoAndWritesNoHistoryBesideTheProject() {
             Save(savedPath);
             MakeEdit();
-            Save(unwritablePath);
+            var moved = Path.Combine(directory, "moved.ustx");
 
-            DocManager.Inst.AutoSave();
+            Assert.True(Save(moved));
 
-            string autosavePath = Path.Combine(directory, "song-autosave.ustx");
-            Assert.True(File.Exists(autosavePath));
-            Assert.Equal(autosavePath, Preferences.Default.RecoveryPath);
-            // A failed save keeps the recovery file; one that works clears it.
-            Save(unwritablePath);
-            Assert.Equal(autosavePath, Preferences.Default.RecoveryPath);
-            Save("");
-            Assert.Equal(string.Empty, Preferences.Default.RecoveryPath);
+            Assert.True(DocManager.Inst.ChangesSaved);
+            Assert.Equal(new[] { moved, savedPath }, Directory.GetFileSystemEntries(directory).Order());
+            DocManager.Inst.Undo();
+            Assert.DoesNotContain("edited", Project.Name);
+            Assert.Equal(moved, Project.FilePath);
+            Assert.False(DocManager.Inst.ChangesSaved);
+        }
+
+        [Fact]
+        public void AnAdoptedFileIsTheProjectsWithoutBeingWritten() {
+            Save(savedPath);
+            MakeEdit();
+            var adopted = Path.Combine(directory, "adopted.ustx");
+            File.WriteAllText(adopted, "as the host wrote it");
+
+            DocManager.Inst.AdoptFile(adopted);
+
+            Assert.Equal(adopted, Project.FilePath);
+            Assert.True(DocManager.Inst.ChangesSaved);
+            Assert.True(SaveWasPublished);
+            Assert.Equal("as the host wrote it", File.ReadAllText(adopted));
+            Assert.True(DocManager.Inst.GetUndoState(out _));
+        }
+
+        [Fact]
+        public void AFileIsNotAdoptedWhileHistoryWouldStayWithTheLastOne() {
+            DocManager.Inst.KeepsHistoryFiles = true;
+            Assert.Throws<InvalidOperationException>(() => DocManager.Inst.AdoptFile(savedPath));
         }
     }
 }

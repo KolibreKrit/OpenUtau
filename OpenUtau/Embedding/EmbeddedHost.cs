@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -28,7 +28,7 @@ using OpenUtau.Classic;
 using OpenUtau.Core;
 using OpenUtau.Core.Render;
 using OpenUtau.Core.DawIntegration;
-using OpenUtau.Core.Ustx;
+using OpenUtau.Core.Doc;
 using OpenUtau.Core.Util;
 using ReactiveUI;
 using ReactiveUI.Primitives;
@@ -98,18 +98,6 @@ namespace OpenUtau.App.Embedding {
         static int untold;
         const int phonemesChanged = 0, projectEdited = 1;
 
-        /// <summary>OpenUtau renders the project ahead of playback when it loads and after each edit. A part
-        /// whose phonemes arrive after that render has started is left out of it, and OpenUtau's own playback
-        /// would render it on demand. The application plays the song instead, so OpenUtau renders again once
-        /// the phonemes arrive.</summary>
-        sealed class RenderWhenPhonemized : ICmdSubscriber {
-            public void OnNext(UCommand cmd, bool isUndo) {
-                if (cmd is PhonemizedNotification phonemized) {
-                    DocManager.Inst.ExecuteCmd(new PreRenderNotification(phonemized.part));
-                }
-            }
-        }
-
         /// <summary>Offers to remap a track's voice colors when OpenUtau asks, as the standalone OpenUtau's main window
         /// does: after a project opens, and after a track's singer changes in the track bar. Without it, a DiffSinger
         /// track that changes to a singer with other subbanks keeps its old color numbers, and sings in other colors.
@@ -131,13 +119,18 @@ namespace OpenUtau.App.Embedding {
         /// that change what OpenUtau sings, such as tempo or expressions, phonemize again, so they are told when
         /// the phonemes arrive. Vibrato changes nothing reported.</summary>
         sealed class TellChanges : ICmdSubscriber {
+            readonly EditWatch edits = new();
+
             public void OnNext(UCommand cmd, bool isUndo) {
+                bool edited = edits.Edited(cmd);
+                // An edit without a command doesn't say what it changed, so it may have changed notes or tracks.
                 if (cmd is PhonemizedNotification || cmd is LoadProjectNotification
                     || cmd is TrackCommand || cmd is PartCommand
-                    || cmd is NoteCommand && cmd is not VibratoCommand) {
+                    || cmd is NoteCommand && cmd is not VibratoCommand
+                    || cmd is UNotification && edited) {
                     Tell(phonemesChanged);
                 }
-                if (cmd is not UNotification) {
+                if (edited) {
                     Tell(projectEdited);
                 }
             }
@@ -217,9 +210,11 @@ namespace OpenUtau.App.Embedding {
             var mainScheduler = TaskScheduler.FromCurrentSynchronizationContext();
             loading = Task.Run(() => {
                 ToolsManager.Inst.Initialize();
+                // The application keeps the project's file and its recovery copies, so OpenUtau writes no history beside it.
+                DocManager.Inst.KeepsHistoryFiles = false;
+                // Before the singers, so the warnings their search raises can be published.
+                DocManager.Inst.Initialize(mainThread, action => Dispatcher.UIThread.Post(action));
                 SingerManager.Inst.Initialize();
-                DocManager.Inst.Initialize(mainThread, mainScheduler);
-                DocManager.Inst.PostOnUIThread = action => Dispatcher.UIThread.Post(action);
                 // The hosting application plays the sound.
                 PlaybackManager.Inst.AudioOutput = new DummyAudioOutput();
             });
@@ -243,7 +238,6 @@ namespace OpenUtau.App.Embedding {
                 pianoRoll = new PianoRoll(viewModel);
                 pianoRoll.InitializePianoRollWindowAsync();
                 pianoRoll.ViewModel.PlaybackViewModel = new PlaybackViewModel();
-                DocManager.Inst.AddSubscriber(new RenderWhenPhonemized());
                 DocManager.Inst.AddSubscriber(new RemapVoiceColors());
                 var bar = trackBar = new TrackBar(ShowTrack);
                 DockPanel.SetDock(bar, Dock.Top);
@@ -405,7 +399,7 @@ namespace OpenUtau.App.Embedding {
 
         /// <summary>The managed part of <see cref="WriteProjectCopy"/>. Wave parts are written relative to the
         /// project's own file, which <see cref="OpenProjectCopy"/> reads them from.</summary>
-        public static void WriteCopy(string destination) => WriteFor(DocManager.Inst.Project.FilePath, destination);
+        public static void WriteCopy(string destination) => WriteFor(DocManager.Inst.ProjectDoc.FilePath, destination);
 
         /// <summary>Writes the open project, with its unsaved changes, to <paramref name="path"/> as a save there would,
         /// for <see cref="MoveProject"/>. Until that the project keeps its file, and its changes stay unsaved. The file
@@ -446,28 +440,28 @@ namespace OpenUtau.App.Embedding {
             if (!File.Exists(path)) {
                 throw new FileNotFoundException("The project wasn't written there", path);
             }
-            DocManager.Inst.ExecuteCmd(new SaveProjectNotification(path) { Written = true });
+            DocManager.Inst.AdoptFile(path);
         }
 
         /// <summary>Writes the open project to <paramref name="destination"/> with its wave parts relative to
         /// <paramref name="home"/>.</summary>
         static void WriteFor(string home, string destination) {
-            var project = DocManager.Inst.Project;
-            var version = project.ustxVersion;
-            var file = project.FilePath;
-            // The project in memory has the current format, whatever version it was read from.
-            project.ustxVersion = Core.Format.Ustx.kUstxVersion;
-            project.FilePath = home;
-            try {
-                project.BeforeSave();
-                WholeFile.Write(destination, Yaml.DefaultSerializer.Serialize(project), ".copying", replace: true);
-            } finally {
-                project.ustxVersion = version;
-                project.FilePath = file;
-                project.AfterSave();
-            }
+            WriteProject(DocManager.Inst.ProjectDoc, home, destination, ".copying", replace: true);
             Log.Information($"Embedded OpenUtau wrote a copy of its project to {destination}");
         }
+
+        static void WriteProject(ProjectDoc project, string home, string destination, string suffix, bool replace) =>
+            WholeFile.Write(destination, Core.Format.Ustx.Serialize(project with { FilePath = home }, destination), suffix, replace);
+
+        /// <summary>Opens a project in place of the current one, whose tracks' IDs then find nothing.</summary>
+        static void Load(ProjectDoc project, bool recovered = false) {
+            ids.Clear();
+            DocManager.Inst.ExecuteCmd(new LoadProjectNotification(project));
+            // OpenUtau's own flag for a project opened from a backup, which stays unsaved until it is saved.
+            DocManager.Inst.Recovered = recovered;
+        }
+
+        static ProjectDoc EmptyProject() => MutableProjectBridge.FromMutable(Core.Format.Ustx.Create());
 
         /// <summary>Puts an empty project in place of the current one, discarding unsaved changes, so
         /// nothing of the last project shows or plays.</summary>
@@ -479,8 +473,7 @@ namespace OpenUtau.App.Embedding {
             opening = null;
             Unopened = null;
             if (ready) {
-                DocManager.Inst.ExecuteCmd(new LoadProjectNotification(Core.Format.Ustx.Create()));
-                DocManager.Inst.Recovered = false;
+                Load(EmptyProject());
                 Log.Information("Embedded OpenUtau closed its project");
             }
         });
@@ -515,18 +508,17 @@ namespace OpenUtau.App.Embedding {
         // The embedded editor has no main window to receive Undo and Redo when no part is open.
         public static void BindEmptyEditorUndo(Control root, PianoRoll view) {
             root.AddHandler(InputElement.KeyDownEvent, (_, args) => {
-                if (args.Handled || view.ViewModel.NotesViewModel.Part != null) return;
+                if (args.Handled || view.ViewModel.NotesViewModel.CurrentPartDoc != null) return;
                 if (TopLevel.GetTopLevel(root)?.FocusManager?.GetFocusedElement() is TextBox field
                     && field.IsEnabled && field.IsEffectivelyVisible && field.IsFocused) return;
                 var command = OperatingSystem.IsMacOS() ? KeyModifiers.Meta : KeyModifiers.Control;
                 if (args.Key != Key.Z || (args.KeyModifiers != command && args.KeyModifiers != (command | KeyModifiers.Shift))) return;
-                var before = new HashSet<UPart>(DocManager.Inst.Project.parts);
+                var before = DocManager.Inst.ProjectDoc.Parts.Select(part => part.Id).ToHashSet();
                 if (args.KeyModifiers.HasFlag(KeyModifiers.Shift)) DocManager.Inst.Redo();
                 else DocManager.Inst.Undo();
-                var project = DocManager.Inst.Project;
-                var part = project.parts.OfType<UVoicePart>().FirstOrDefault(part => !before.Contains(part));
+                var part = DocManager.Inst.ProjectDoc.Parts.OfType<VoicePartDoc>().FirstOrDefault(part => !before.Contains(part.Id));
                 if (part != null) {
-                    DocManager.Inst.ExecuteCmd(new LoadPartNotification(part, project, part.position));
+                    DocManager.Inst.ExecuteCmd(new LoadPartNotification(part.Id, part.Position));
                     view.AttachExpressions();
                 }
                 args.Handled = true;
@@ -539,16 +531,7 @@ namespace OpenUtau.App.Embedding {
 
         public static void CreateProject(string destination) {
             if (File.Exists(destination)) throw new IOException($"\"{destination}\" already exists");
-            var project = Core.Format.Ustx.Create();
-            project.tracks.Clear();
-            project.FilePath = destination;
-            project.ustxVersion = Core.Format.Ustx.kUstxVersion;
-            project.BeforeSave();
-            try {
-                WholeFile.Write(destination, Yaml.DefaultSerializer.Serialize(project), ".creating", replace: false);
-            } finally {
-                project.AfterSave();
-            }
+            WriteProject(EmptyProject() with { Tracks = ImmutableArray<TrackDoc>.Empty }, destination, destination, ".creating", replace: false);
         }
 
         /// <summary>The managed part of <see cref="ImportProject"/>. It refuses a destination that exists, and the
@@ -560,21 +543,12 @@ namespace OpenUtau.App.Embedding {
             // The importer gives tracks installed singers, which Start may still be searching for when the
             // application imports. If the search failed, the tracks start without singers.
             Task.WhenAny(loading).Wait();
-            // The phonemizer would answer the importer's requests through the open project.
-            var project = DocManager.Inst.ReadWithoutPhonemizing(() => Core.Format.Formats.ReadProject(new[] { source }))
-                ?? throw new InvalidDataException($"No project in \"{source}\"");
+            var project = ProjectDocReducers.NormalizeLoaded(Core.Format.Formats.ReadProject(new[] { source })
+                ?? throw new InvalidDataException($"No project in \"{source}\""));
             if (Path.GetExtension(source).Equals(".svp", StringComparison.OrdinalIgnoreCase)) {
-                ImportSingers.Select(project, File.ReadAllText(source));
-                EmbeddedNoteEdits.MarkPitch(project);
+                project = EmbeddedNoteEdits.MarkPitch(ImportSingers.Select(project, File.ReadAllText(source)));
             }
-            project.ustxVersion = Core.Format.Ustx.kUstxVersion;
-            project.FilePath = destination;
-            project.BeforeSave();
-            try {
-                WholeFile.Write(destination, Yaml.DefaultSerializer.Serialize(project), ".importing", replace: false);
-            } finally {
-                project.AfterSave();
-            }
+            WriteProject(project, destination, destination, ".importing", replace: false);
             Log.Information($"Embedded OpenUtau imported {source} as {destination}");
             return ImportSingers.ReportOf(project);
         }
@@ -616,54 +590,33 @@ namespace OpenUtau.App.Embedding {
         });
 
         /// <summary>The managed part of <see cref="AddTrackFrom"/>. Returns the first track added.</summary>
-        public static UTrack AddTracks(string source, string name) => AddTracksNamed(source, UnusedName(DocManager.Inst.Project, name));
+        public static TrackDoc AddTracks(string source, string name) => AddTracksNamed(source, UnusedName(DocManager.Inst.ProjectDoc, name));
 
         /// <summary>The managed part of <see cref="AddTrackNamed"/>. Returns the first track added.</summary>
-        public static UTrack AddTracksNamed(string source, string name) {
-            var project = DocManager.Inst.Project;
+        public static TrackDoc AddTracksNamed(string source, string name) {
             // As for Import, the tracks' singers may still be being searched for.
             Task.WhenAny(loading).Wait();
-            // The tracks' parts phonemize once they are in the open project, not as the file is read.
-            var loaded = DocManager.Inst.ReadWithoutPhonemizing(() => Core.Format.Ustx.Load(source));
-            if (loaded.tracks.Count == 0) {
+            var loaded = MutableProjectBridge.FromMutable(Core.Format.Ustx.Load(source));
+            if (loaded.Tracks.Length == 0) {
                 throw new InvalidDataException($"No tracks in \"{source}\"");
             }
-            foreach (var (abbr, descriptor) in loaded.expressions) {
-                project.expressions.TryAdd(abbr, descriptor);
-            }
-            int first = project.tracks.Count;
-            loaded.tracks[0].TrackName = name;
-            DocManager.Inst.StartUndoGroup("command.import.track");
-            try {
-                for (int i = 0; i < loaded.tracks.Count; ++i) {
-                    var track = loaded.tracks[i];
-                    track.AfterLoad(project);
-                    track.TrackNo = first + i;
-                    DocManager.Inst.ExecuteCmd(new AddTrackCommand(project, track));
-                }
-                foreach (var part in loaded.parts) {
-                    part.trackNo += first;
-                    // Notes and curves take the open project's expressions. A wave part keeps the path it found
-                    // beside the file it came from.
-                    if (part is UVoicePart) {
-                        part.AfterLoad(project, project.tracks[part.trackNo]);
-                    }
-                    DocManager.Inst.ExecuteCmd(new AddPartCommand(project, part));
-                }
-            } finally {
-                DocManager.Inst.EndUndoGroup();
-            }
-            for (int i = 0; i < loaded.tracks.Count; ++i) {
+            loaded = loaded with { Tracks = loaded.Tracks.SetItem(0, loaded.Tracks[0] with { TrackName = name }) };
+            int first = DocManager.Inst.ProjectDoc.Tracks.Length;
+            // Notes and curves take the open project's expressions, joined by those only the added tracks have. A wave
+            // part keeps the path it found beside the file it came from.
+            DocManager.Inst.ExecuteDocEdit(project => ProjectDocReducers.NormalizeLoaded(
+                ProjectDocReducers.ImportTracks(project, new[] { loaded }, importTempo: false)), "command.import.track");
+            for (int i = 0; i < loaded.Tracks.Length; ++i) {
                 DocManager.Inst.ExecuteCmd(new VoiceColorRemappingNotification(first + i, true));
             }
             EmbeddedMix.TracksChanged();
-            Log.Information($"Embedded OpenUtau added {loaded.tracks.Count} tracks from {source} as {loaded.tracks[0].TrackName}");
-            return loaded.tracks[0];
+            Log.Information($"Embedded OpenUtau added {loaded.Tracks.Length} tracks from {source} as {name}");
+            return DocManager.Inst.ProjectDoc.Tracks[first];
         }
 
         // The name, or the name numbered from 2, that none of the project's tracks has.
-        static string UnusedName(UProject project, string name) {
-            bool Taken(string candidate) => project.tracks.Any(t => t.TrackName == candidate);
+        static string UnusedName(ProjectDoc project, string name) {
+            bool Taken(string candidate) => project.Tracks.Any(t => t.TrackName == candidate);
             if (!Taken(name)) {
                 return name;
             }
@@ -677,19 +630,19 @@ namespace OpenUtau.App.Embedding {
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         delegate void TrackFunction(IntPtr context, int id, int trackNo, IntPtr utf8, int length);
 
-        // The IDs given to tracks, which stay with a track through renames, moves and OpenUtau's Undo and Redo, but
-        // not into a project opened again from its file.
-        static readonly ConditionalWeakTable<UTrack, object> ids = new();
+        // The IDs given to tracks, which stay with a track through renames, moves, OpenUtau's Undo and Redo, and being
+        // taken out and added again, but not into a project opened again from its file.
+        static readonly Dictionary<Guid, int> ids = new();
         static int lastId;
 
         /// <summary>The track's ID, given when first asked for.</summary>
-        public static int IdOf(UTrack track) => (int)ids.GetValue(track, _ => Interlocked.Increment(ref lastId));
+        public static int IdOf(TrackDoc track) => ids.TryGetValue(track.Id, out int id) ? id : ids[track.Id] = ++lastId;
 
         /// <summary>The open project's track with the ID, or null.</summary>
-        public static UTrack? TrackWithId(int id) =>
-            DocManager.Inst.Project?.tracks.FirstOrDefault(t => ids.TryGetValue(t, out var given) && (int)given == id);
+        public static TrackDoc? TrackWithId(int id) =>
+            DocManager.Inst.ProjectDoc.Tracks.FirstOrDefault(t => ids.TryGetValue(t.Id, out int given) && given == id);
 
-        static void Report(IntPtr function, IntPtr context, UTrack track, int trackNo) {
+        static void Report(IntPtr function, IntPtr context, TrackDoc track, int trackNo) {
             var receive = Marshal.GetDelegateForFunctionPointer<TrackFunction>(function);
             var name = Encoding.UTF8.GetBytes(track.TrackName + "\0");
             var pinned = GCHandle.Alloc(name, GCHandleType.Pinned);
@@ -715,7 +668,7 @@ namespace OpenUtau.App.Embedding {
                 throw new InvalidOperationException("No project is open to remove a track from");
             }
             var path = Utf8(destination) ?? throw new ArgumentNullException(nameof(destination));
-            if (TrackWithId(id) is UTrack track) {
+            if (TrackWithId(id) is TrackDoc track) {
                 int trackNo = track.TrackNo;
                 SaveAndRemove(track, path);
                 Report(function, context, track, trackNo);
@@ -734,16 +687,16 @@ namespace OpenUtau.App.Embedding {
                 throw new InvalidOperationException("No project is open to remove a track from");
             }
             var path = Utf8(destination) ?? throw new ArgumentNullException(nameof(destination));
-            if (SaveAndRemoveNumbered(trackNo, path) is UTrack track) {
+            if (SaveAndRemoveNumbered(trackNo, path) is TrackDoc track) {
                 Report(function, context, track, trackNo);
             }
         });
 
         /// <summary>The managed part of <see cref="RemoveTrackNumbered"/>. Gives the track it removed, or null when the
         /// open project has no track at the number.</summary>
-        public static UTrack? SaveAndRemoveNumbered(int trackNo, string destination) {
-            var tracks = DocManager.Inst.Project.tracks;
-            if (trackNo < 0 || trackNo >= tracks.Count) {
+        public static TrackDoc? SaveAndRemoveNumbered(int trackNo, string destination) {
+            var tracks = DocManager.Inst.ProjectDoc.Tracks;
+            if (trackNo < 0 || trackNo >= tracks.Length) {
                 return null;
             }
             var track = tracks[trackNo];
@@ -752,26 +705,17 @@ namespace OpenUtau.App.Embedding {
         }
 
         /// <summary>The managed part of <see cref="RemoveAddedTrack"/>, for a track of the open project.</summary>
-        public static void SaveAndRemove(UTrack track, string destination) {
-            var project = DocManager.Inst.Project;
+        public static void SaveAndRemove(TrackDoc track, string destination) {
             // A copy of the whole project as it would be saved, less the other tracks and their parts.
-            string whole;
-            project.BeforeSave();
-            try {
-                whole = Yaml.DefaultSerializer.Serialize(project);
-            } finally {
-                project.AfterSave();
-            }
-            var alone = new Yaml().Deserialize<UProject>(whole);
-            alone.tracks = new List<UTrack> { alone.tracks[track.TrackNo] };
-            alone.voiceParts = (alone.voiceParts ?? new List<UVoicePart>()).Where(p => p.trackNo == track.TrackNo).ToList();
-            alone.voiceParts.ForEach(p => p.trackNo = 0);
-            alone.waveParts = new List<UWavePart>();
-            alone.ustxVersion = Core.Format.Ustx.kUstxVersion;
-            WholeFile.Write(destination, Yaml.DefaultSerializer.Serialize(alone), ".removing", replace: true);
+            var project = DocManager.Inst.ProjectDoc;
+            WriteProject(project with {
+                Tracks = ImmutableArray.Create(track with { TrackNo = 0 }),
+                Parts = project.Parts.OfType<VoicePartDoc>().Where(p => p.TrackNo == track.TrackNo)
+                    .Select(p => (PartDoc)(p with { TrackNo = 0 })).ToImmutableArray(),
+            }, destination, destination, ".removing", replace: true);
             DocManager.Inst.StartUndoGroup("command.track.delete");
             try {
-                DocManager.Inst.ExecuteCmd(new RemoveTrackCommand(project, track));
+                DocManager.Inst.ExecuteCmd(new RemoveTrackCommand(track.Id));
             } finally {
                 DocManager.Inst.EndUndoGroup();
             }
@@ -789,7 +733,7 @@ namespace OpenUtau.App.Embedding {
         });
 
         [UnmanagedCallersOnly]
-        public static int ReadShownTrack() => pianoRoll?.ViewModel.NotesViewModel.Part?.trackNo ?? -1;
+        public static int ReadShownTrack() => pianoRoll?.ViewModel.NotesViewModel.CurrentPartDoc?.TrackNo ?? -1;
 
         static IDisposable? renderHold;
 
@@ -883,7 +827,7 @@ namespace OpenUtau.App.Embedding {
                 // An edit OpenUtau validates later would leave its part looking up to date until then.
                 DocManager.Inst.FlushValidation();
             }
-            var json = EmbeddedNotes.PhonemesJson(Usable ? DocManager.Inst.Project : null);
+            var json = EmbeddedNotes.PhonemesJson(Usable ? DocManager.Inst.ProjectDoc : null);
             var text = new byte[json.Length + 1];
             json.CopyTo(text, 0);
             var pinned = GCHandle.Alloc(text, GCHandleType.Pinned);
@@ -898,8 +842,8 @@ namespace OpenUtau.App.Embedding {
         [UnmanagedCallersOnly]
         public static int ReadNoteEdits(IntPtr function, IntPtr context) => Guard("read editable notes", () => {
             if (!Usable || !Dispatcher.UIThread.CheckAccess()) throw new InvalidOperationException("The piano roll isn't ready");
-            var selection = pianoRoll?.ViewModel.NotesViewModel.Selection.ToHashSet();
-            SendNoteText(function, context, EmbeddedNoteEdits.Snapshot(DocManager.Inst.Project, n => selection?.Contains(n) == true));
+            var selection = pianoRoll?.ViewModel.NotesViewModel.Selection.SelectedIds.ToHashSet();
+            SendNoteText(function, context, EmbeddedNoteEdits.Snapshot(DocManager.Inst.ProjectDoc, n => selection?.Contains(n) == true));
         });
 
         // As ReadNoteEdits, with each note of the track also giving its state and each of its parts its pitch deviation curve,
@@ -907,14 +851,14 @@ namespace OpenUtau.App.Embedding {
         [UnmanagedCallersOnly]
         public static int ReadNoteStates(int track, IntPtr function, IntPtr context) => Guard("read notes' states", () => {
             if (!Usable || !Dispatcher.UIThread.CheckAccess()) throw new InvalidOperationException("The piano roll isn't ready");
-            var selection = pianoRoll?.ViewModel.NotesViewModel.Selection.ToHashSet();
-            SendNoteText(function, context, EmbeddedNoteEdits.Snapshot(DocManager.Inst.Project, n => selection?.Contains(n) == true, track));
+            var selection = pianoRoll?.ViewModel.NotesViewModel.Selection.SelectedIds.ToHashSet();
+            SendNoteText(function, context, EmbeddedNoteEdits.Snapshot(DocManager.Inst.ProjectDoc, n => selection?.Contains(n) == true, track));
         });
 
         [UnmanagedCallersOnly]
         public static int ApplyNoteEdits(IntPtr request, IntPtr function, IntPtr context) => Guard("edit notes", () => {
             if (!Usable || !Dispatcher.UIThread.CheckAccess()) throw new InvalidOperationException("The piano roll isn't ready");
-            var result = EmbeddedNoteEdits.Apply(DocManager.Inst.Project, Marshal.PtrToStringUTF8(request) ?? "");
+            var result = EmbeddedNoteEdits.Apply(DocManager.Inst.ProjectDoc, Marshal.PtrToStringUTF8(request) ?? "");
             SendNoteText(function, context, result);
         });
 
@@ -923,7 +867,7 @@ namespace OpenUtau.App.Embedding {
         [UnmanagedCallersOnly]
         public static int SetPhonemeOffsets(IntPtr request) => Guard("move phonemes", () => {
             if (!Usable || !Dispatcher.UIThread.CheckAccess()) throw new InvalidOperationException("The piano roll isn't ready");
-            var commands = EmbeddedNoteEdits.OffsetCommands(DocManager.Inst.Project, Marshal.PtrToStringUTF8(request) ?? "")
+            var commands = EmbeddedNoteEdits.OffsetCommands(DocManager.Inst.ProjectDoc, Marshal.PtrToStringUTF8(request) ?? "")
                 ?? throw new ArgumentException("That isn't a request for this project's phonemes", nameof(request));
             DocManager.Inst.StartUndoGroup("command.note.edit");
             try {
@@ -1091,7 +1035,7 @@ namespace OpenUtau.App.Embedding {
             if (!ready) {
                 return;
             }
-            int tick = Math.Max(0, DocManager.Inst.Project.timeAxis.MsPosToTickPos(ms));
+            int tick = Math.Max(0, DocManager.Inst.ProjectDoc.TimeAxis.MsPosToTickPos(ms));
             // A parked play head reported again after rounding leaves OpenUtau's where it is.
             if (Math.Abs(tick - DocManager.Inst.playPosTick) >= DawManager.PlayheadEpsilonTicks) {
                 DocManager.Inst.ExecuteCmd(new SeekPlayPosTickNotification(tick));
@@ -1123,7 +1067,7 @@ namespace OpenUtau.App.Embedding {
                 return false;
             }
             if (tick >= 0) {
-                transport(seek, DocManager.Inst.Project.timeAxis.TickPosToMsPos(tick));
+                transport(seek, DocManager.Inst.ProjectDoc.TimeAxis.TickPosToMsPos(tick));
             }
             transport(playOrPause, 0);
             return true;
@@ -1135,7 +1079,7 @@ namespace OpenUtau.App.Embedding {
         }
 
         internal static void Seek(int tick) {
-            transport?.Invoke(seek, DocManager.Inst.Project.timeAxis.TickPosToMsPos(tick));
+            transport?.Invoke(seek, DocManager.Inst.ProjectDoc.TimeAxis.TickPosToMsPos(tick));
         }
 
         /// <summary>The managed side of <see cref="OpenProject"/> once OpenUtau is ready, and of
@@ -1157,8 +1101,8 @@ namespace OpenUtau.App.Embedding {
             }
             if (ustx) {
                 // A long project takes a second or more to read, which would stop the application's window.
-                Task.Run(() => Core.Format.Ustx.Read(source)).ContinueWith(read => Dispatcher.UIThread.Post(() =>
-                    Finish(request, source, copy != null, () => Core.Format.Ustx.Install(read.Result, file))));
+                Task.Run(() => MutableProjectBridge.FromMutable(Core.Format.Ustx.Deserialize(File.ReadAllText(source), file, new Yaml())))
+                    .ContinueWith(read => Dispatcher.UIThread.Post(() => Finish(request, source, copy != null, () => read.GetAwaiter().GetResult())));
             } else {
                 Finish(request, source, copy != null, () => Core.Format.Formats.ReadProject(new[] { source })
                     ?? throw new InvalidDataException($"No project in \"{source}\""));
@@ -1169,22 +1113,19 @@ namespace OpenUtau.App.Embedding {
         /// one naming that unopened if it throws, unless a later open or a close replaced <paramref name="request"/>.
         /// A project read from a copy opens with changes unsaved. Then runs the call to show a track or notes that
         /// waited for it.</summary>
-        static void Finish(object request, string source, bool copy, Func<UProject> read) {
+        static void Finish(object request, string source, bool copy, Func<ProjectDoc> read) {
             if (opening != request) {
                 return;
             }
             opening = null;
             try {
-                DocManager.Inst.ExecuteCmd(new LoadProjectNotification(read()));
+                Load(read(), copy);
                 DocManager.Inst.ExecuteCmd(new VoiceColorRemappingNotification(-1, true));
-                // OpenUtau's own flag for a project opened from a backup, which stays unsaved until it is saved.
-                DocManager.Inst.Recovered = copy;
                 Log.Information($"Embedded OpenUtau opened {source}");
             } catch (Exception e) {
                 Log.Error(e, $"Embedded OpenUtau couldn't open {source}");
                 Unopened = source;
-                DocManager.Inst.ExecuteCmd(new LoadProjectNotification(Core.Format.Ustx.Create()));
-                DocManager.Inst.Recovered = false;
+                Load(EmptyProject());
             }
             RunPendingView();
         }
@@ -1207,12 +1148,11 @@ namespace OpenUtau.App.Embedding {
         }
 
         static void ShowTrack(int trackNo) {
-            var project = DocManager.Inst.Project;
-            var part = project.parts.OfType<UVoicePart>().Where(p => p.trackNo == trackNo).OrderBy(p => p.position).FirstOrDefault();
+            var part = EmbeddedNotes.VoiceParts(DocManager.Inst.ProjectDoc, trackNo).FirstOrDefault();
             if (part == null || pianoRoll == null) {
                 return;
             }
-            DocManager.Inst.ExecuteCmd(new LoadPartNotification(part, project, part.position));
+            DocManager.Inst.ExecuteCmd(new LoadPartNotification(part.Id, part.Position));
             pianoRoll.AttachExpressions();
         }
 
@@ -1222,27 +1162,25 @@ namespace OpenUtau.App.Embedding {
 
         /// <summary>The piano roll part of <see cref="ShowTrackAt"/>. False if the track has no voice part.</summary>
         public static bool ShowPartIn(PianoRoll pianoRoll, int trackNo, int tick, bool frameView = true) {
-            var project = DocManager.Inst.Project;
-            return ShowPartIn(pianoRoll, EmbeddedNotes.PartAt(project, trackNo, tick), tick, frameView);
+            return ShowPartIn(pianoRoll, EmbeddedNotes.PartAt(DocManager.Inst.ProjectDoc, trackNo, tick), tick, frameView);
         }
 
-        internal static bool ShowPartIn(PianoRoll pianoRoll, UVoicePart? part, int tick, bool frameView) {
-            var project = DocManager.Inst.Project;
+        internal static bool ShowPartIn(PianoRoll pianoRoll, VoicePartDoc? part, int tick, bool frameView) {
             if (part == null) {
                 return false;
             }
             var notesVm = pianoRoll.ViewModel.NotesViewModel;
-            int at = Math.Clamp(tick, part.position, part.End) - part.position;
-            bool opened = notesVm.Part != part;
+            int at = Math.Clamp(tick, part.Position, part.End) - part.Position;
+            bool opened = notesVm.PartId != part.Id;
             // Without a size the view's offset means nothing yet, so the tick centres whatever it shows.
             bool centre = opened || notesVm.Bounds.Width <= 0 || notesVm.Bounds.Height <= 0;
             if (opened) {
-                DocManager.Inst.ExecuteCmd(new LoadPartNotification(part, project, part.position + at));
+                DocManager.Inst.ExecuteCmd(new LoadPartNotification(part.Id, part.Position + at));
                 pianoRoll.AttachExpressions();
             }
             // Loading centres the tick only if the piano roll already has a size. A part already open moves only when the
             // tick is out of view, since playback would otherwise page the view across to it.
-            if (frameView) WhenSized(notesVm, part, () => {
+            if (frameView) WhenSized(notesVm, part.Id, () => {
                 if (centre || at < notesVm.TickOffset || at >= notesVm.TickOffset + notesVm.ViewportTicks) {
                     double tickOffset = Math.Clamp(at - notesVm.ViewportTicks / 2, 0, Math.Max(0, part.Duration - notesVm.ViewportTicks));
                     notesVm.TickOffset = notesVm.ClampTickOffset(tickOffset);
@@ -1253,22 +1191,21 @@ namespace OpenUtau.App.Embedding {
 
         /// <summary>The piano roll part of <see cref="ShowNotes"/>. False if no tick names a note of the track.</summary>
         public static bool ShowNotesIn(PianoRoll pianoRoll, int trackNo, IReadOnlyList<int> ticks, bool select) {
-            var project = DocManager.Inst.Project;
-            var found = EmbeddedNotes.FindNotes(project, trackNo, ticks);
+            var found = EmbeddedNotes.FindNotes(DocManager.Inst.ProjectDoc, trackNo, ticks);
             if (found == null) {
                 return false;
             }
             var (part, notes) = found.Value;
             var notesVm = pianoRoll.ViewModel.NotesViewModel;
-            if (notesVm.Part != part) {
-                DocManager.Inst.ExecuteCmd(new LoadPartNotification(part, project, part.position + notes[0].position));
+            if (notesVm.PartId != part.Id) {
+                DocManager.Inst.ExecuteCmd(new LoadPartNotification(part.Id, part.Position + notes[0].Position));
                 pianoRoll.AttachExpressions();
             }
             if (select) {
-                notesVm.Selection.Select(notes);
+                notesVm.Selection.SelectIds(notes.Select(n => n.Id));
                 MessageBus.Current.SendMessage(new NotesSelectionEvent(notesVm.Selection));
             }
-            WhenSized(notesVm, part, () => {
+            WhenSized(notesVm, part.Id, () => {
                 var (tickOffset, trackOffset) = EmbeddedNotes.Placement(notes,
                     notesVm.ViewportTicks, notesVm.ViewportTracks, notesVm.HScrollBarMax, notesVm.VScrollBarMax);
                 notesVm.TickOffset = notesVm.ClampTickOffset(tickOffset);
@@ -1280,7 +1217,7 @@ namespace OpenUtau.App.Embedding {
         /// <summary>Scrolls the piano roll now if it has a size, otherwise once it has one, as when a call made
         /// before OpenUtau was ready runs before the piano roll is laid out. A scroll still waiting is dropped, and
         /// so is this one if another part opens first.</summary>
-        static void WhenSized(NotesViewModel notesVm, UVoicePart part, Action scroll) {
+        static void WhenSized(NotesViewModel notesVm, Guid part, Action scroll) {
             pendingScroll?.Dispose();
             pendingScroll = null;
             if (notesVm.Bounds.Width > 0 && notesVm.Bounds.Height > 0) {
@@ -1295,7 +1232,7 @@ namespace OpenUtau.App.Embedding {
                 }
                 waiting?.Dispose();
                 pendingScroll = null;
-                if (notesVm.Part == part) {
+                if (notesVm.PartId == part) {
                     scroll();
                 }
             });
@@ -1321,7 +1258,7 @@ namespace OpenUtau.App.Embedding {
         [UnmanagedCallersOnly]
         public static int SaveProject() => Guard("save", () => {
             if (Usable && !DocManager.Inst.ChangesSaved && !Save()) {
-                throw new IOException($"Couldn't save the project to \"{DocManager.Inst.Project.FilePath}\"");
+                throw new IOException($"Couldn't save the project to \"{DocManager.Inst.ProjectDoc.FilePath}\"");
             }
         });
 
@@ -1329,17 +1266,12 @@ namespace OpenUtau.App.Embedding {
         [UnmanagedCallersOnly]
         public static int HasChanges() => Usable && !DocManager.Inst.ChangesSaved ? 1 : 0;
 
-        static bool HasFile => !string.IsNullOrEmpty(DocManager.Inst.Project.FilePath);
+        static bool HasFile => !string.IsNullOrEmpty(DocManager.Inst.ProjectDoc.FilePath);
 
         /// <summary>Saves the project to its file, as OpenUtau's Save does. False if the project has no file or
         /// OpenUtau couldn't write it, which OpenUtau itself only reports in a message.</summary>
         public static bool Save() {
-            if (!HasFile) {
-                return false;
-            }
-            var save = new SaveProjectNotification("");
-            DocManager.Inst.ExecuteCmd(save);
-            return save.Saved;
+            return HasFile && DocManager.Inst.SaveProject();
         }
 
         /// <summary>Dialogs need an owner window that is showing, and the embedded piano roll has none, so a tiny

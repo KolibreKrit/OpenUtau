@@ -10,10 +10,13 @@ using Avalonia.Interactivity;
 using Avalonia.VisualTree;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
+using OpenUtau.Api;
 using OpenUtau.App.Controls;
 using OpenUtau.App.Embedding;
 using OpenUtau.App.ViewModels;
 using OpenUtau.Core;
+using OpenUtau.Core.Doc;
+using OpenUtau.Core.Render;
 using OpenUtau.Core.Ustx;
 using OpenUtau.Core.Util;
 using Xunit;
@@ -42,19 +45,18 @@ namespace OpenUtau.UiTest {
             foreach (var track in project.tracks) {
                 EmbeddedHostTest.AddPart(project, track.TrackNo, 1920 * track.TrackNo, 4);
             }
-            project.AfterLoad();
             project.tracks[0].Singer = new Singer("Alto");
-            project.tracks[1].Singer = USinger.CreateMissing("SynthV voice");
+            project.tracks[1].singer = "SynthV voice";
             return project;
         }
 
-        // Opens the project and shows the bar in a window. The bar shows tracks through shown. The project is
-        // validated once OpenUtau has started, so that phonemes are asked for.
+        static ProjectDoc Current => EmbeddedHostTest.Current;
+
+        // Opens the project and shows the bar in a window. The bar shows tracks through shown.
         static void WithBar(UProject project, Action<TrackBar, List<int>> test) => HeadlessUi.Run(() => {
-            MainWindowTest.InitCore();
-            DocManager.Inst.RequestFrame = null;
-            project.ValidateFull();
-            DocManager.Inst.ExecuteCmd(new LoadProjectNotification(project));
+            EmbeddedHostTest.InitEmbedded();
+            using var singers = EmbeddedHostTest.InstallSingers(project);
+            EmbeddedHostTest.OpenProject(project);
             var shown = new List<int>();
             var bar = new TrackBar(shown.Add);
             // At the top, as above the piano roll, with room below for the singer menu.
@@ -65,11 +67,11 @@ namespace OpenUtau.UiTest {
                 HeadlessUi.Flush();
                 test(bar, shown);
                 // Phonemes arriving after the project is replaced would belong to no project.
-                EmbeddedHostTest.WaitForPhonemes(project);
+                EmbeddedHostTest.WaitForPhonemes();
             } finally {
                 window.Close();
                 DocManager.Inst.RemoveSubscriber(bar);
-                DocManager.Inst.ExecuteCmd(new LoadProjectNotification(Core.Format.Ustx.Create()));
+                EmbeddedHostTest.OpenProject(Core.Format.Ustx.Create());
                 Preferences.Default.RecentSingers = recentSingers;
                 Preferences.Save();
                 HeadlessUi.Flush();
@@ -96,7 +98,7 @@ namespace OpenUtau.UiTest {
         }
 
         // Lists the singer among OpenUtau's installed singers while the test runs.
-        static void WithInstalled(USinger singer, Action test) {
+        internal static void WithInstalled(USinger singer, Action test) {
             var manager = SingerManager.Inst;
             manager.SingerGroups.TryGetValue(singer.SingerType, out var group);
             manager.Singers[singer.Id] = singer;
@@ -151,8 +153,7 @@ namespace OpenUtau.UiTest {
 
         [Fact]
         public void ReturnAsSoonAsTheAddSingerMenuReportsOpenAddsItsFirstSinger() {
-            var project = Project();
-            WithBar(project, (bar, _) => WithInstalled(new Singer("Soprano"), () => {
+            WithBar(Project(), (bar, _) => WithInstalled(new Singer("Soprano"), () => {
                 bar.ShowAddSingerMenu();
                 Assert.True(TrackBar.SingerMenuOpen);
                 // Straight to the control that has the keyboard, as a host's key arrives before OpenUtau's waiting
@@ -161,16 +162,15 @@ namespace OpenUtau.UiTest {
                 focused.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
                 HeadlessUi.Flush();
                 Assert.False(TrackBar.SingerMenuOpen);
-                Assert.Equal(3, project.tracks.Count);
-                Assert.True(project.tracks[2].Singer.Found);
+                Assert.Equal(3, Current.Tracks.Length);
+                Assert.Equal("Soprano", Current.Tracks[2].SingerId);
             }));
         }
 
         [Fact]
         public void ATracksSingerMenuReportsOpenOnlyWhileItsSearchBoxHasTheKeyboard() {
-            var project = Project();
             var soprano = new Singer("Soprano");
-            WithBar(project, (bar, _) => WithInstalled(soprano, () => {
+            WithBar(Project(), (bar, _) => WithInstalled(soprano, () => {
                 Assert.True(bar.ShowSingerMenu(1));
                 HeadlessUi.Flush();
                 var window = TopLevel.GetTopLevel(bar)!;
@@ -188,37 +188,36 @@ namespace OpenUtau.UiTest {
                 focused.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
                 HeadlessUi.Flush();
                 Assert.False(TrackBar.SingerMenuOpen);
-                Assert.Same(soprano, project.tracks[1].Singer);
+                Assert.Equal(soprano.Id, Current.Tracks[1].SingerId);
             }));
         }
 
         [Fact]
         public void AddSingerCreatesAnEmptyPartAndUndoRemovesTheWholeSinger() {
-            var project = Project();
             var soprano = new Singer("Soprano");
-            WithBar(project, (bar, shown) => WithInstalled(soprano, () => {
+            WithBar(Project(), (bar, shown) => WithInstalled(soprano, () => {
                 Click(TabButton(bar, "Add singer…"));
                 Click(TopLevel.GetTopLevel(bar)!.GetVisualDescendants().OfType<Border>().Single(tile =>
                     tile.Classes.Contains("singerTile") && (tile.DataContext as SingerTileViewModel)?.Singer == soprano));
-                Assert.Equal(3, project.tracks.Count);
-                Assert.Equal("Soprano", project.tracks[2].TrackName);
-                Assert.Same(soprano, project.tracks[2].Singer);
+                Assert.Equal(3, Current.Tracks.Length);
+                Assert.Equal("Soprano", Current.Tracks[2].TrackName);
+                Assert.Equal(soprano.Id, Current.Tracks[2].SingerId);
                 Assert.Equal(soprano.Id, Preferences.Default.RecentSingers.First());
-                var part = Assert.Single(project.parts.OfType<UVoicePart>(), part => part.trackNo == 2);
-                Assert.Empty(part.notes);
+                var part = Assert.Single(Current.Parts.OfType<VoicePartDoc>(), part => part.TrackNo == 2);
+                Assert.Empty(part.Notes);
                 Assert.True(part.Duration >= 1920);
                 Assert.Equal(2, shown.Last());
 
                 DocManager.Inst.Undo();
                 HeadlessUi.Flush();
-                Assert.Equal(2, project.tracks.Count);
-                Assert.DoesNotContain(project.parts, part => part.trackNo == 2);
+                Assert.Equal(2, Current.Tracks.Length);
+                Assert.DoesNotContain(Current.Parts, part => part.TrackNo == 2);
 
                 DocManager.Inst.Redo();
                 HeadlessUi.Flush();
-                Assert.Equal(3, project.tracks.Count);
-                Assert.Same(soprano, project.tracks[2].Singer);
-                Assert.Same(part, Assert.Single(project.parts, part => part.trackNo == 2));
+                Assert.Equal(3, Current.Tracks.Length);
+                Assert.Equal(soprano.Id, Current.Tracks[2].SingerId);
+                Assert.Equal(part.Id, Assert.Single(Current.Parts, part => part.TrackNo == 2).Id);
             }));
         }
 
@@ -250,7 +249,7 @@ namespace OpenUtau.UiTest {
                 Assert.Equal(new[] { 1 }, shown);
 
                 var part = project.parts.Single(p => p.trackNo == 1);
-                DocManager.Inst.ExecuteCmd(new LoadPartNotification(part, project, part.position));
+                DocManager.Inst.ExecuteCmd(new LoadPartNotification(part.Id, part.position));
                 HeadlessUi.Flush();
 
                 Assert.Equal(new[] { false, true }, bar.Tabs.Select(tab => tab.Shown));
@@ -259,27 +258,25 @@ namespace OpenUtau.UiTest {
 
         [Fact]
         public void ASingerChosenFromATabsMenuIsOneStepUndoTakesBack() {
-            var project = Project();
             var soprano = new Singer("Soprano");
-            WithBar(project, (bar, _) => WithInstalled(soprano, () => {
+            WithBar(Project(), (bar, _) => WithInstalled(soprano, () => {
                 Click(Arrow(bar, "Harmony · No singer"));
                 Click(TopLevel.GetTopLevel(bar)!.GetVisualDescendants().OfType<Border>().Single(tile =>
                     tile.Classes.Contains("singerTile") && (tile.DataContext as SingerTileViewModel)?.Singer == soprano));
-                Assert.Same(soprano, project.tracks[1].Singer);
+                Assert.Equal(soprano.Id, Current.Tracks[1].SingerId);
                 Assert.Equal("Harmony · Soprano", bar.Tabs[1].Text);
 
                 DocManager.Inst.Undo();
                 HeadlessUi.Flush();
 
-                Assert.False(project.tracks[1].Singer.Found);
+                Assert.Equal("SynthV voice", Current.Tracks[1].SingerId);
                 Assert.Equal("Harmony · No singer", bar.Tabs[1].Text);
             }));
         }
 
         [Fact]
         public void ATabsArrowOpensTheSingerMenuWithThePhonemizerAndRendererUnderAdvanced() {
-            var project = Project();
-            WithBar(project, (bar, _) => {
+            WithBar(Project(), (bar, _) => {
                 var arrow = bar.GetVisualDescendants().OfType<Button>().First(button => button.Content as string == "▾");
                 arrow.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 HeadlessUi.Flush();
@@ -293,22 +290,21 @@ namespace OpenUtau.UiTest {
                 Assert.False(advanced.IsExpanded);
                 advanced.IsExpanded = true;
                 HeadlessUi.Flush();
-                var lead = project.tracks[0];
+                var lead = Current.Tracks[0];
                 var choices = ((Control)advanced.Content!).GetVisualDescendants();
                 Assert.Equal(new[] { "Phonemizer", "Renderer" },
                     choices.OfType<TextBlock>().Where(text => text.Parent is DockPanel).Select(text => text.Text));
-                Assert.Equal(new[] { $"{lead.Phonemizer.Tag} ▾", $"{lead.RendererSettings.renderer} ▾" },
+                Assert.Equal(new[] { $"{PhonemizerFactory.Get(lead.PhonemizerName!)!.tag} ▾", $"{Renderers.GetRendererName(lead)} ▾" },
                     choices.OfType<Button>().Select(button => button.Content as string));
             });
         }
 
         [Fact]
         public void TabsFollowTheTracks() {
-            var project = Project();
-            WithBar(project, (bar, _) => {
+            WithBar(Project(), (bar, _) => {
                 DocManager.Inst.StartUndoGroup("test");
-                DocManager.Inst.ExecuteCmd(new RenameTrackCommand(project, project.tracks[0], "Solo"));
-                DocManager.Inst.ExecuteCmd(new AddTrackCommand(project, new UTrack(project) { TrackNo = 2, TrackName = "Bass" }));
+                DocManager.Inst.ExecuteCmd(new RenameTrackCommand(Current.Tracks[0].Id, "Solo"));
+                DocManager.Inst.ExecuteCmd(new AddTrackCommand(TrackDoc.CreateDefault(Current, 2, "Bass")));
                 DocManager.Inst.EndUndoGroup();
                 HeadlessUi.Flush();
                 Assert.Equal(new[] { "Solo · Alto", "Harmony · No singer", "Bass · No singer" }, bar.Tabs.Select(tab => tab.Text));
@@ -330,7 +326,6 @@ namespace OpenUtau.UiTest {
             WaveFileWriter.CreateWaveFile16(file, new SignalGenerator(44100, 1) { Gain = 0 }.Take(TimeSpan.FromSeconds(1)));
             try {
                 var backing = new UWavePart { trackNo = 2, FilePath = file };
-                backing.Load(project);
                 project.parts.Add(backing);
                 WithBar(project, (bar, _) => {
                     Assert.Equal(new[] { 0, 1 }, bar.Tabs.Select(tab => tab.TrackNo));
