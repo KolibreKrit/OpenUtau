@@ -1187,6 +1187,10 @@ namespace OpenUtau.App.ViewModels {
                         DocManager.Inst.Post(new PhraseRenderStateNotification(partId, phrase, false));
                     }
                     DocManager.Inst.Post(new ProgressBarNotification(0, cacheClearedMsg));
+                    if (App.Embedded) {
+                        // Playback renders the phrases again in OpenUtau, and never runs in a host.
+                        DocManager.Inst.Post(new PreRenderNotification());
+                    }
                 });
             }
         }

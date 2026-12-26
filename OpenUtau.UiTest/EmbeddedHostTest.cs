@@ -110,10 +110,17 @@ namespace OpenUtau.UiTest {
             }
         }
 
-        // Renders each phrase as silence, at once.
+        // Renders each phrase as silence, at once. Pitched, it also gives notes a pitch, as DiffSinger's does.
         sealed class SilentRenderer : IRenderer {
-            public const string Name = "SILENT";
-            public USingerType SingerType => USingerType.Classic;
+            public const string Name = "SILENT", PitchedName = "SILENT PITCHED";
+            /// <summary>Has each phrase build fail, as the build asks the renderer for its name off the UI thread.</summary>
+            public static volatile bool BuildsFail;
+            readonly bool pitched;
+            public SilentRenderer(bool pitched = false) {
+                this.pitched = pitched;
+            }
+            public USingerType SingerType => pitched ? USingerType.DiffSinger : USingerType.Classic;
+            public bool SupportsRenderPitch => pitched;
             public bool SupportsExpression(ExpressionDescriptorDoc descriptor) => false;
             public RenderResult Layout(RenderPhrase phrase) => new() {
                 leadingMs = phrase.leadingMs,
@@ -127,21 +134,31 @@ namespace OpenUtau.UiTest {
                 result.samples = new float[(int)(result.estimatedLengthMs * 44100 / 1000)];
                 return result;
             }
-            public RenderPitchResult LoadRenderedPitch(RenderPhrase phrase) => new();
+            public RenderPitchResult LoadRenderedPitch(RenderPhrase phrase) {
+                // As long as a model may take, so the pitch lands once the edit's render pass has taken its phrases.
+                Thread.Sleep(400);
+                var ticks = Enumerable.Range(0, phrase.duration / 5).Select(i => i * 5f).ToArray();
+                return new() { ticks = ticks, tones = ticks.Select(_ => 65f).ToArray() };
+            }
             public ExpressionDescriptorDoc[] GetSuggestedExpressions(USinger singer, URenderSettings renderSettings) =>
                 Array.Empty<ExpressionDescriptorDoc>();
-            public override string ToString() => Name;
+            public override string ToString() => BuildsFail && !Dispatcher.UIThread.CheckAccess()
+                ? throw new InvalidOperationException("The test has phrase builds fail.")
+                : pitched ? PitchedName : Name;
         }
 
         // Gives each track the singer and renderer above, so OpenUtau renders the project's parts.
-        static UProject Renderable(UProject project) {
+        static UProject Renderable(UProject project, bool pitched = false) {
             // Renderers makes only OpenUtau's own renderers by name.
             var renderers = (ConcurrentDictionary<string, IRenderer>)typeof(Renderers)
                 .GetField("rendererCache", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
             renderers[SilentRenderer.Name] = new SilentRenderer();
+            renderers[SilentRenderer.PitchedName] = new SilentRenderer(pitched: true);
             foreach (var track in project.tracks) {
                 track.Singer = new TestSinger();
-                track.RendererSettings = new URenderSettings { renderer = SilentRenderer.Name };
+                track.RendererSettings = new URenderSettings {
+                    renderer = pitched ? SilentRenderer.PitchedName : SilentRenderer.Name
+                };
             }
             return project;
         }
@@ -1572,6 +1589,79 @@ namespace OpenUtau.UiTest {
 
                     until(s => Settled(s) && s.GetProperty("parts").GetArrayLength() == 2);
                 });
+            });
+        }
+
+        [Fact]
+        public void TheAppIsToldWhenAPhraseBuildFails() {
+            var project = Renderable(Project(out var first, out _));
+            WithPianoRoll(project, first, pianoRoll => {
+                RenderAll();
+                WithSnapshotsSent(until => {
+                    Assert.Equal(3, until(Settled).GetProperty("parts").GetArrayLength());
+                    LetSongsPass();
+                    try {
+                        SilentRenderer.BuildsFail = true;
+                        ChangeLyric(first, "la");
+                        // The part has no phrases to wait for. Its phonemes arrive before the build fails, so they
+                        // can't tell of it.
+                        until(s => Settled(s) && s.GetProperty("parts").GetArrayLength() < 3);
+                    } finally {
+                        SilentRenderer.BuildsFail = false;
+                    }
+                });
+            });
+        }
+
+        [Fact]
+        public void FastLivePitchRendersInAHost() {
+            var project = Renderable(Project(out var first, out _), pitched: true);
+            var prefs = Core.Util.Preferences.Default;
+            int mode = prefs.RealTimePitchMode;
+            WithPianoRoll(project, first, pianoRoll => {
+                EmbeddedMix.Listen(null);
+                RenderAll();
+                try {
+                    EmbeddedHost.RenderFastLivePitch();
+                    prefs.RealTimePitchMode = (int)Core.Util.LivePitchMode.Fast;
+                    DocManager.Inst.StartUndoGroup("test");
+                    DocManager.Inst.ExecuteCmd(new MoveNoteCommand(first.Id, Live(first).Notes[0].Id, 0, 1));
+                    DocManager.Inst.EndUndoGroup();
+
+                    var clock = Stopwatch.StartNew();
+                    while (Live(first).FindCurve(Core.Format.Ustx.PITD)?.IsEmpty != false) {
+                        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10), "No live pitch was drawn");
+                        Thread.Sleep(10);
+                        HeadlessUi.Flush();
+                    }
+
+                    AssertCurrent(Rendered().GetProperty("parts")[0]);
+                } finally {
+                    prefs.RealTimePitchMode = mode;
+                    Core.DiffSinger.RealTimePitchGenerationService.PreRendersFast = false;
+                }
+            });
+        }
+
+        [Fact]
+        public void ClearingThePhraseCacheRendersThePartAgainInAHost() {
+            var project = Renderable(Project(out var first, out _));
+            WithPianoRoll(project, first, pianoRoll => {
+                EmbeddedMix.Listen(null);
+                var before = RenderAll().GetProperty("parts")[0].GetProperty("audioHash").GetString();
+                var embedded = App.App.Embedded;
+                try {
+                    App.App.Embedded = true;
+                    pianoRoll.ViewModel.NotesViewModel.SelectAllNotes();
+                    pianoRoll.ViewModel.NotesViewModel.ClearPhraseCache();
+                    Assert.True(Snapshot().GetProperty("parts")[0].GetProperty("outdated").GetBoolean());
+
+                    var part = Rendered().GetProperty("parts")[0];
+                    Assert.Equal(before, part.GetProperty("audioHash").GetString());
+                    Assert.Equal(0, EmbeddedMix.ReadAudio(before!, out _));
+                } finally {
+                    App.App.Embedded = embedded;
+                }
             });
         }
 

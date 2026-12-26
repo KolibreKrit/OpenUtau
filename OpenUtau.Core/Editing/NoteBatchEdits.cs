@@ -744,7 +744,7 @@ namespace OpenUtau.Core.Editing {
                 if (recordUndo) {
                     docManager.ExecuteDocEdit(reducer, nameKey: "command.batch.note", validateOptions: validateOptions);
                 } else {
-                    docManager.ApplyTransientDocEdit(reducer, validateOptions, preRender: !fastRealtime);
+                    docManager.ApplyTransientDocEdit(reducer, validateOptions, preRender: !fastRealtime || RealTimePitchGenerationService.PreRendersFast);
                 }
             });
         }

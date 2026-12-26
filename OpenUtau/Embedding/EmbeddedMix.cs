@@ -71,7 +71,6 @@ namespace OpenUtau.App.Embedding {
                         break;
                     case PhrasesBuiltNotification:
                     case PartRenderedNotification:
-                    case WaveformReadyNotification:
                     case SaveProjectNotification:
                         break;
                     case UNotification when !edited:
