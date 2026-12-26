@@ -36,11 +36,48 @@ namespace OpenUtau.App.Embedding {
         double inputHostSeconds, pendingSeconds;
         string pendingPlan = "";
         bool frameQueued, trace, showFinalPitch;
-        ImmutableArray<RenderPhrase> previous;
-        int pitchRevision, delivered;
-        Guid? pitchPart;
+        readonly PitchState pitchState = new();
         record PitchRun(double on, double step, float[] values);
-        PitchRun[] pitch = Array.Empty<PitchRun>();
+
+        sealed class PitchState {
+            ImmutableArray<RenderPhrase> previousPhrases;
+            Guid? visiblePart;
+            int deliveredRevision;
+            PitchRun[] runsForPart = Array.Empty<PitchRun>();
+            public int Revision { get; private set; }
+            public PitchRun[]? Pending => Revision == Volatile.Read(ref deliveredRevision) ? null : runsForPart;
+            public void Delivered(int revision) => Volatile.Write(ref deliveredRevision, revision);
+
+            public void Update(VoicePartDoc? visible, bool trace) {
+                var current = ImmutableArray<RenderPhrase>.Empty;
+                if (trace && visible != null && Core.Execution.AppSession.Current.WorkGraph.TryGetRenderPhrases(visible.Id, out var found))
+                    current = found;
+                if (visiblePart == visible?.Id && previousPhrases == current) return;
+                previousPhrases = current;
+                visiblePart = visible?.Id;
+                Revision++;
+                var runs = new List<PitchRun>();
+                var axis = DocManager.Inst.ProjectDoc.TimeAxis;
+                foreach (var phrase in current) {
+                    double At(int i) => axis.TickPosToMsPos(phrase.position - phrase.leading + i * 5) / 1000;
+                    var values = phrase.pitches;
+                    for (int i = 0; i + 1 < values.Length;) {
+                        if (!(values[i] > 0 && values[i + 1] > 0)) { i++; continue; }
+                        int first = i;
+                        double start = At(i), step = At(i + 1) - start;
+                        i++;
+                        while (i + 1 < values.Length && values[i + 1] > 0 &&
+                               Math.Abs(At(i + 1) - start - step * (i + 1 - first)) < 1e-7) i++;
+                        var points = new float[i - first + 1];
+                        for (int j = 0; j < points.Length; j++) points[j] = values[first + j] / 100;
+                        runs.Add(new PitchRun(start, step, points));
+                    }
+                }
+                runsForPart = runs.ToArray();
+            }
+
+        }
+
         record Drawing(string Frame, int Revision);
         Drawing drawing = new("", 0);
         readonly List<Action> restoreChrome = new();
@@ -54,7 +91,7 @@ namespace OpenUtau.App.Embedding {
 
         public string ReadFrame() {
             var drawn = Volatile.Read(ref drawing);
-            delivered = drawn.Revision;
+            pitchState.Delivered(drawn.Revision);
             return drawn.Frame;
         }
 
@@ -83,7 +120,7 @@ namespace OpenUtau.App.Embedding {
             context.DrawLine(new Pen(ThemeManager.AccentBrush2, 1), new Point(drawnPlayheadX, 0),
                 new Point(drawnPlayheadX, vm.Bounds.Height));
             if (frameOrigin == null) return;
-            var snapshot = new Drawing(Snapshot(frameOrigin), pitchRevision);
+            var snapshot = new Drawing(Snapshot(frameOrigin), pitchState.Revision);
             var batch = ElementComposition.GetElementVisual(canvas)!.Compositor.RequestCompositionBatchCommitAsync();
             batch.Rendered.ContinueWith(_ => {
                 if (Volatile.Read(ref active)) Volatile.Write(ref drawing, snapshot);
@@ -153,17 +190,18 @@ namespace OpenUtau.App.Embedding {
         Frame? frame;
         int frameTrack = -1;
         string frameLines = "";
+        bool sharedFrame;
         double frameWidth;
         long sequence;
         static double Number(string value) => double.Parse(value, CultureInfo.InvariantCulture);
         static Dictionary<string, string> Fields(string plan) => plan.Split('\t')
             .Where(f => f.Contains('=')).Select(f => f.Split('=', 2)).ToDictionary(f => f[0], f => f[1]);
 
-        static List<Phrase> Phrases(string lines, int track, double room) {
+        static List<Phrase> Phrases(string lines, int? singer, double room) {
             var result = new List<Phrase>();
             foreach (var line in lines.Split(',', StringSplitOptions.RemoveEmptyEntries)) {
                 var fields = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (int.Parse(fields[0], CultureInfo.InvariantCulture) != track) continue;
+                if (singer.HasValue && int.Parse(fields[0], CultureInfo.InvariantCulture) != singer.Value) continue;
                 var words = fields.Skip(1).Select(f => f.Split(':')).Select(f => new Phrase(Number(f[0]), Number(f[1]))).ToList();
                 for (int first = 0; first < words.Count;) {
                     double on = words[first].On, off = words.Skip(first).Max(w => w.Off);
@@ -239,9 +277,11 @@ namespace OpenUtau.App.Embedding {
                 centre = Get("scroll") == "phrases" ? Centre(track, left, right) : Centre(track, seconds - 1, seconds + 4);
             } else if (Get("scroll") == "phrases") {
                 var lines = Get("lines");
-                if (frameTrack != track || frameLines != lines || Math.Abs(frameWidth - width) > 0.05) frame = null;
+                bool shared = Get("frame").Length > 0;
+                if (shared != sharedFrame || frameTrack != track || frameLines != lines || Math.Abs(frameWidth - width) > 0.05) frame = null;
+                sharedFrame = shared;
                 frameTrack = track; frameLines = lines; frameWidth = width;
-                var phrases = Phrases(lines, track, Math.Max(0.2, most - 0.65));
+                var phrases = Phrases(lines, shared ? null : track, Math.Max(0.2, most - 0.65));
                 var next = phrases.FirstOrDefault(p => p.Off + 0.1 > seconds);
                 bool inside = frame != null && seconds >= frame.Left && seconds < frame.Right - 0.15;
                 if (frame == null || !inside || (next != null && seconds >= next.On - 0.45
@@ -282,44 +322,16 @@ namespace OpenUtau.App.Embedding {
             playheadHighlight?.SetCurrentValue(Control.IsVisibleProperty, false);
         }
 
-        void ReadPitch(VoicePartDoc? visible) {
-            var current = ImmutableArray<RenderPhrase>.Empty;
-            if (trace && visible != null && Core.Execution.AppSession.Current.WorkGraph.TryGetRenderPhrases(visible.Id, out var found))
-                current = found;
-            if (pitchPart == visible?.Id && previous == current) return;
-            previous = current;
-            pitchPart = visible?.Id;
-            pitchRevision++;
-            var runs = new List<PitchRun>();
-            var axis = DocManager.Inst.ProjectDoc.TimeAxis;
-            foreach (var phrase in current) {
-                double At(int i) => axis.TickPosToMsPos(phrase.position - phrase.leading + i * 5) / 1000;
-                var values = phrase.pitches;
-                for (int i = 0; i + 1 < values.Length;) {
-                    if (!(values[i] > 0 && values[i + 1] > 0)) { i++; continue; }
-                    int first = i;
-                    double start = At(i), step = At(i + 1) - start;
-                    i++;
-                    while (i + 1 < values.Length && values[i + 1] > 0 &&
-                           Math.Abs(At(i + 1) - start - step * (i + 1 - first)) < 1e-7) i++;
-                    var points = new float[i - first + 1];
-                    for (int j = 0; j < points.Length; j++) points[j] = values[first + j] / 100;
-                    runs.Add(new PitchRun(start, step, points));
-                }
-            }
-            pitch = runs.ToArray();
-        }
-
         public string Snapshot(Control origin) {
             var vm = roll.ViewModel.NotesViewModel;
             var canvas = roll.GetVisualDescendants().OfType<NotesCanvas>().First();
             var at = canvas.TranslatePoint(new Point(), origin) ?? new Point();
             var axis = DocManager.Inst.ProjectDoc.TimeAxis;
-            ReadPitch(vm.CurrentPartDoc);
+            pitchState.Update(vm.CurrentPartDoc, trace);
             double offset = (vm.CurrentPartDoc?.Position ?? 0) + vm.TickOffset;
             return JsonSerializer.Serialize(new {
-                pitchRevision,
-                pitch = pitchRevision != delivered ? pitch : null,
+                pitchRevision = pitchState.Revision,
+                pitch = pitchState.Pending,
                 track = (vm.CurrentPartDoc?.TrackNo ?? 0) + 1,
                 left = axis.TickPosToMsPos(offset) / 1000,
                 right = axis.TickPosToMsPos(offset + vm.ViewportTicks) / 1000,
