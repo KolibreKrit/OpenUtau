@@ -221,6 +221,31 @@ namespace OpenUtau.UiTest {
         });
 
         [Fact]
+        public void ShowcaseFollowsTheFinalPitchOfTheVisiblePart() {
+            var project = Renderable(Project(out var first, out _));
+            WithPianoRoll(project, first, roll => {
+                WaitForPhonemes();
+                var stage = new EmbeddedShowcase(roll);
+                var vm = roll.ViewModel.NotesViewModel;
+                vm.ShowFinalPitch = false;
+                stage.Begin(false);
+                stage.Update("steer=1\tscroll=smooth\tbar=2\tswitches=0:1\ttrace=1", 0.1);
+                Assert.True(vm.ShowFinalPitch);
+                var view = JsonDocument.Parse(stage.Snapshot(roll)).RootElement;
+                var runs = view.GetProperty("pitch").EnumerateArray().ToArray();
+                Assert.NotEmpty(runs);
+                Assert.Contains(runs, run => run.GetProperty("values").EnumerateArray()
+                    .Any(value => Math.Abs(value.GetDouble() - first.notes.First().tone) < 0.5));
+                stage.Update("steer=1\tscroll=smooth\tbar=2\tswitches=0:1\ttrace=0", 0.2);
+                var silent = JsonDocument.Parse(stage.Snapshot(roll)).RootElement;
+                Assert.Empty(silent.GetProperty("pitch").EnumerateArray());
+                Assert.NotEqual(view.GetProperty("pitchRevision").GetInt32(), silent.GetProperty("pitchRevision").GetInt32());
+                stage.End();
+                Assert.False(vm.ShowFinalPitch);
+            });
+        }
+
+        [Fact]
         public void ShowcaseShowsThePlayheadWhileTheHostPlays() {
             var project = Project(out var first, out _);
             WithPianoRoll(project, first, roll => {
@@ -495,8 +520,11 @@ namespace OpenUtau.UiTest {
             });
         }
 
-        [Fact]
-        public void ShowcaseTurnsToTheNextPhraseBeforeItsFirstWord() {
+        [Theory]
+        [InlineData("1", "", true)]
+        [InlineData("2", "", false)]
+        [InlineData("2", "0:0.5,1.5:2", true)]
+        public void ShowcaseTurnsToTheNextPhraseBeforeItsFirstWord(string singer, string frame, bool turns) {
             var project = Project(out var first, out _);
             WithPianoRoll(project, first, roll => {
                 roll.ViewModel.NotesViewModel.ShowNoteParams = false;
@@ -504,14 +532,16 @@ namespace OpenUtau.UiTest {
                 Assert.True(roll.ViewModel.NotesViewModel.Bounds.Width > 900);
                 var stage = new EmbeddedShowcase(roll);
                 stage.Begin(false);
-                const string plan = "steer=1\tscroll=phrases\tpitch=1\tshown=1\tstill=1\tswitches=0:1\tlines=1 0:0.5,1 1.5:2";
+                var plan = $"steer=1\tscroll=phrases\tpitch=1\tshown=1\tstill=1\tswitches=0:1\tframe={frame}\tlines=1 0:0.5,{singer} 1.5:2";
                 stage.Update(plan, 0);
                 var vm = roll.ViewModel.NotesViewModel;
                 var left = vm.TickOffset;
                 stage.Update(plan, 0.8);
                 Assert.Equal(left, vm.TickOffset);
                 stage.Update(plan, 1.1);
-                Assert.True(vm.TickOffset > left + 400);
+                if (turns) Assert.True(vm.TickOffset > left + 400);
+                else Assert.Equal(left, vm.TickOffset);
+                Assert.Equal(0, vm.CurrentPartDoc!.TrackNo);
                 stage.End();
             });
         }
