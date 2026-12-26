@@ -28,6 +28,7 @@ using OpenUtau.Classic;
 using OpenUtau.Core;
 using OpenUtau.Core.Render;
 using OpenUtau.Core.DawIntegration;
+using OpenUtau.Core.DiffSinger;
 using OpenUtau.Core.Doc;
 using OpenUtau.Core.Util;
 using ReactiveUI;
@@ -174,6 +175,9 @@ namespace OpenUtau.App.Embedding {
         // The application says which track needs a singer, so its notes need no sound in the mix.
         public static void KeepSingerlessTracksSilent() => SineRenderer.Disabled = true;
 
+        // OpenUtau never plays here, so nothing else would render what fast live pitch draws.
+        public static void RenderFastLivePitch() => RealTimePitchGenerationService.PreRendersFast = true;
+
         /// <summary>Starts Avalonia and OpenUtau without any OpenUtau window. A null data path
         /// uses OpenUtau's usual data folder. On Linux, Avalonia runs on X11, and its events wait for
         /// <see cref="Pump"/>.</summary>
@@ -187,6 +191,7 @@ namespace OpenUtau.App.Embedding {
             // before anything reads the preferences, which would register the WebGPU plugin.
             Onnx.GpuFilter = EmbeddedRunners.Allows;
             KeepSingerlessTracksSilent();
+            RenderFastLivePitch();
             Program.InitLogging();
             Log.Information($"Embedded OpenUtau. Data path = {PathManager.Inst.DataPath}");
             App.Embedded = true;

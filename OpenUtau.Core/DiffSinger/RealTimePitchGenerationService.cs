@@ -18,6 +18,10 @@ namespace OpenUtau.Core.DiffSinger {
 
         internal static bool SuppressCallbacks;
 
+        /// <summary>Whether fast live pitch starts a render pass, as normal live pitch does. OpenUtau leaves it to
+        /// playback, and a host that plays the audio itself has none.</summary>
+        public static bool PreRendersFast { get; set; }
+
         static readonly HashSet<Type> TriggerCommandTypes = new HashSet<Type> {
             typeof(AddNoteCommand),
             typeof(RemoveNoteCommand),

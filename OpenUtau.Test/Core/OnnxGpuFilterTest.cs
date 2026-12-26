@@ -42,10 +42,12 @@ namespace OpenUtau.Core {
             var own = new Dictionary<string, Preferences.OnnxWorkloadConfig> {
                 ["safe"] = new() { Enabled = true, Runner = Onnx.WebGpuRunner },
                 ["other"] = new() { Enabled = true, Runner = Onnx.WebGpuRunner },
+                ["directml"] = new() { Enabled = true, Runner = Onnx.DirectMlRunner },
             };
 
             Assert.Equal(Onnx.WebGpuRunner, Resolve(Onnx.CpuRunner, "safe", own));
             Assert.Equal(Onnx.CpuRunner, Resolve(Onnx.CpuRunner, "other", own));
+            Assert.Equal(Onnx.CpuRunner, Resolve(Onnx.CpuRunner, "directml", own));
         }
 
         [Fact]
