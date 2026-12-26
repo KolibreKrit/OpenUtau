@@ -1013,11 +1013,7 @@ namespace OpenUtau.App.Embedding {
         public static int ReadShowcase(double seconds, IntPtr function, IntPtr context) => Guard("read showcase", () => {
             if (showcase == null || editor == null) throw new InvalidOperationException("Stage hasn't begun");
             showcase.RequestFrame(showcasePlan, seconds, editor);
-            var text = Encoding.UTF8.GetBytes(showcase.RenderedFrame);
-            var pinned = GCHandle.Alloc(text, GCHandleType.Pinned);
-            try {
-                Marshal.GetDelegateForFunctionPointer<TextFunction>(function)(context, pinned.AddrOfPinnedObject(), text.Length);
-            } finally { pinned.Free(); }
+            SendText(function, context, showcase.ReadFrame());
         });
 
         /// <summary>Restores the editor captured before Preview or Record, including its shown part and chrome.</summary>

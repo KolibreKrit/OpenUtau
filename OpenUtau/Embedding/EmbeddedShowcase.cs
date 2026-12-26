@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
+using OpenUtau.Core.Render;
 using System.Linq;
 using System.Globalization;
 using System.Text.Json;
@@ -32,8 +34,15 @@ namespace OpenUtau.App.Embedding {
         string scrolling = "";
         long externalViewWrites;
         double inputHostSeconds, pendingSeconds;
-        string pendingPlan = "", renderedFrame = "";
-        bool frameQueued;
+        string pendingPlan = "";
+        bool frameQueued, trace, showFinalPitch;
+        ImmutableArray<RenderPhrase> previous;
+        int pitchRevision, delivered;
+        Guid? pitchPart;
+        record PitchRun(double on, double step, float[] values);
+        PitchRun[] pitch = Array.Empty<PitchRun>();
+        record Drawing(string Frame, int Revision);
+        Drawing drawing = new("", 0);
         readonly List<Action> restoreChrome = new();
 
         public EmbeddedShowcase(PianoRoll roll) {
@@ -41,7 +50,13 @@ namespace OpenUtau.App.Embedding {
             canvas = roll.GetVisualDescendants().OfType<NotesCanvas>().First();
         }
 
-        public string RenderedFrame => Volatile.Read(ref renderedFrame);
+        public string RenderedFrame => Volatile.Read(ref drawing).Frame;
+
+        public string ReadFrame() {
+            var drawn = Volatile.Read(ref drawing);
+            delivered = drawn.Revision;
+            return drawn.Frame;
+        }
 
         // The overlay reads only the camera and clock of a batch the compositor has drawn. New host samples
         // coalesce until the next render frame, so a faster JUCE display callback cannot run ahead of the roll.
@@ -68,10 +83,10 @@ namespace OpenUtau.App.Embedding {
             context.DrawLine(new Pen(ThemeManager.AccentBrush2, 1), new Point(drawnPlayheadX, 0),
                 new Point(drawnPlayheadX, vm.Bounds.Height));
             if (frameOrigin == null) return;
-            string snapshot = Snapshot(frameOrigin);
+            var snapshot = new Drawing(Snapshot(frameOrigin), pitchRevision);
             var batch = ElementComposition.GetElementVisual(canvas)!.Compositor.RequestCompositionBatchCommitAsync();
             batch.Rendered.ContinueWith(_ => {
-                if (Volatile.Read(ref active)) Volatile.Write(ref renderedFrame, snapshot);
+                if (Volatile.Read(ref active)) Volatile.Write(ref drawing, snapshot);
             }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
 
@@ -83,6 +98,7 @@ namespace OpenUtau.App.Embedding {
             foreach (var voice in DocManager.Inst.ProjectDoc.Parts.OfType<VoicePartDoc>().Where(p => p.Notes.Length > 0))
                 partSpans.Add(new PartSpan(voice.Id, voice.Position + voice.Notes.Min(n => n.Position),
                     voice.Position + voice.Notes.Max(n => n.End)));
+            showFinalPitch = vm.ShowFinalPitch;
             showTips = vm.ShowTips;
             vm.ShowTips = false;
             tickWidth = vm.TickWidth;
@@ -190,6 +206,8 @@ namespace OpenUtau.App.Embedding {
             string Get(string key, string fallback = "") => f.GetValueOrDefault(key, fallback);
             double N(string key, double fallback) => Get(key) is var v && v.Length > 0 ? Number(v) : fallback;
             if (Get("steer") != "1") return;
+            trace = Get("trace") == "1";
+            roll.ViewModel.NotesViewModel.ShowFinalPitch = trace || showFinalPitch;
             inputHostSeconds = seconds;
             seconds = N("hold", seconds);
             held = Get("hold").Length > 0;
@@ -264,13 +282,44 @@ namespace OpenUtau.App.Embedding {
             playheadHighlight?.SetCurrentValue(Control.IsVisibleProperty, false);
         }
 
+        void ReadPitch(VoicePartDoc? visible) {
+            var current = ImmutableArray<RenderPhrase>.Empty;
+            if (trace && visible != null && Core.Execution.AppSession.Current.WorkGraph.TryGetRenderPhrases(visible.Id, out var found))
+                current = found;
+            if (pitchPart == visible?.Id && previous == current) return;
+            previous = current;
+            pitchPart = visible?.Id;
+            pitchRevision++;
+            var runs = new List<PitchRun>();
+            var axis = DocManager.Inst.ProjectDoc.TimeAxis;
+            foreach (var phrase in current) {
+                double At(int i) => axis.TickPosToMsPos(phrase.position - phrase.leading + i * 5) / 1000;
+                var values = phrase.pitches;
+                for (int i = 0; i + 1 < values.Length;) {
+                    if (!(values[i] > 0 && values[i + 1] > 0)) { i++; continue; }
+                    int first = i;
+                    double start = At(i), step = At(i + 1) - start;
+                    i++;
+                    while (i + 1 < values.Length && values[i + 1] > 0 &&
+                           Math.Abs(At(i + 1) - start - step * (i + 1 - first)) < 1e-7) i++;
+                    var points = new float[i - first + 1];
+                    for (int j = 0; j < points.Length; j++) points[j] = values[first + j] / 100;
+                    runs.Add(new PitchRun(start, step, points));
+                }
+            }
+            pitch = runs.ToArray();
+        }
+
         public string Snapshot(Control origin) {
             var vm = roll.ViewModel.NotesViewModel;
             var canvas = roll.GetVisualDescendants().OfType<NotesCanvas>().First();
             var at = canvas.TranslatePoint(new Point(), origin) ?? new Point();
             var axis = DocManager.Inst.ProjectDoc.TimeAxis;
+            ReadPitch(vm.CurrentPartDoc);
             double offset = (vm.CurrentPartDoc?.Position ?? 0) + vm.TickOffset;
             return JsonSerializer.Serialize(new {
+                pitchRevision,
+                pitch = pitchRevision != delivered ? pitch : null,
                 track = (vm.CurrentPartDoc?.TrackNo ?? 0) + 1,
                 left = axis.TickPosToMsPos(offset) / 1000,
                 right = axis.TickPosToMsPos(offset + vm.ViewportTicks) / 1000,
@@ -307,6 +356,7 @@ namespace OpenUtau.App.Embedding {
                 DocManager.Inst.ExecuteCmd(new LoadPartNotification(id, shown.Position));
                 roll.AttachExpressions();
             }
+            vm.ShowFinalPitch = showFinalPitch;
             vm.ShowTips = showTips;
             vm.ShowPhoneme = showPhoneme;
             vm.ShowWaveform = showWaveform;

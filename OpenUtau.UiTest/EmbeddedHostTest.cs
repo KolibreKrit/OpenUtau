@@ -221,6 +221,31 @@ namespace OpenUtau.UiTest {
         });
 
         [Fact]
+        public void ShowcaseFollowsTheFinalPitchOfTheVisiblePart() {
+            var project = Renderable(Project(out var first, out _));
+            WithPianoRoll(project, first, roll => {
+                WaitForPhonemes();
+                var stage = new EmbeddedShowcase(roll);
+                var vm = roll.ViewModel.NotesViewModel;
+                vm.ShowFinalPitch = false;
+                stage.Begin(false);
+                stage.Update("steer=1\tscroll=smooth\tbar=2\tswitches=0:1\ttrace=1", 0.1);
+                Assert.True(vm.ShowFinalPitch);
+                var view = JsonDocument.Parse(stage.Snapshot(roll)).RootElement;
+                var runs = view.GetProperty("pitch").EnumerateArray().ToArray();
+                Assert.NotEmpty(runs);
+                Assert.Contains(runs, run => run.GetProperty("values").EnumerateArray()
+                    .Any(value => Math.Abs(value.GetDouble() - first.notes.First().tone) < 0.5));
+                stage.Update("steer=1\tscroll=smooth\tbar=2\tswitches=0:1\ttrace=0", 0.2);
+                var silent = JsonDocument.Parse(stage.Snapshot(roll)).RootElement;
+                Assert.Empty(silent.GetProperty("pitch").EnumerateArray());
+                Assert.NotEqual(view.GetProperty("pitchRevision").GetInt32(), silent.GetProperty("pitchRevision").GetInt32());
+                stage.End();
+                Assert.False(vm.ShowFinalPitch);
+            });
+        }
+
+        [Fact]
         public void ShowcaseShowsThePlayheadWhileTheHostPlays() {
             var project = Project(out var first, out _);
             WithPianoRoll(project, first, roll => {
