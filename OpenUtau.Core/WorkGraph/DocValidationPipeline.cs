@@ -169,7 +169,8 @@ namespace OpenUtau.Core.WorkGraph {
             }
         }
 
-        /// <summary>False if the part has newer phrases, or a newer build, already.</summary>
+        /// <summary>False if the part has the phrases of a newer build already. True while a newer build is still
+        /// under way, which <see cref="WorkGraphEngine.WaitPhraseBuild"/> tells.</summary>
         internal static bool ApplyPhraseSourceResult(WorkGraphEngine workGraph, PhraseSource source, RenderPhrase[]? phrases) {
             ImmutableArray<RenderPhrase>? array = phrases != null
                 ? ImmutableArray.Create(phrases)
