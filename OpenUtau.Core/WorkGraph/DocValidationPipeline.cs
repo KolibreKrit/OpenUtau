@@ -164,20 +164,24 @@ namespace OpenUtau.Core.WorkGraph {
                 workGraph.MarkPhraseBuildCompleted(source.PartId, source.Generation);
                 return;
             }
-            ApplyPhraseSourceResult(workGraph, source, phrases);
+            if (ApplyPhraseSourceResult(workGraph, source, phrases)) {
+                DocManager.Inst.ExecuteCmd(new PhrasesBuiltNotification(source.PartId));
+            }
         }
 
-        internal static void ApplyPhraseSourceResult(WorkGraphEngine workGraph, PhraseSource source, RenderPhrase[]? phrases) {
+        /// <summary>False if the part has newer phrases, or a newer build, already.</summary>
+        internal static bool ApplyPhraseSourceResult(WorkGraphEngine workGraph, PhraseSource source, RenderPhrase[]? phrases) {
             ImmutableArray<RenderPhrase>? array = phrases != null
                 ? ImmutableArray.Create(phrases)
                 : null;
             if (!workGraph.TryPublishRenderPhrases(source.PartId, source.Generation, array, cancelPending: false)) {
-                return;
+                return false;
             }
             workGraph.MarkPhraseBuildCompleted(source.PartId, source.Generation);
             if (DocManager.Inst.HasUiHost) {
                 RenderView.Inst.InvalidateAll();
             }
+            return true;
         }
 
         private static void ClearLivePhrases(WorkGraphEngine workGraph, ProjectSession session, Guid partId) {

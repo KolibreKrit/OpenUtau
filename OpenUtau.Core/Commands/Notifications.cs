@@ -364,6 +364,20 @@ namespace OpenUtau.Core {
         public override string ToString() => "Pre-render notification.";
     }
 
+    /// <summary>
+    /// A voice part's phrases were built in the background, or their build failed, and are now the ones its last
+    /// edit gave. The part can then turn out to be rendered already, or to have nothing to render, which no
+    /// <see cref="PartRenderedNotification"/> tells.
+    /// </summary>
+    public class PhrasesBuiltNotification : UNotification {
+        public Guid PartId { get; }
+        public override bool Silent => true;
+        public PhrasesBuiltNotification(Guid partId) {
+            PartId = partId;
+        }
+        public override string ToString() => $"Phrases built | {PartId}";
+    }
+
     public class PartRenderedNotification : UNotification {
         public Guid PartId { get; }
         public PartRenderedNotification(Guid partId) {
