@@ -86,6 +86,8 @@ namespace OpenUtau.UiTest {
 
         // A singer with no voicebank that has an oto for every lyric, so its notes become phrases to render.
         sealed class TestSinger : USinger {
+            /// <summary>The one lyric it has no sample for.</summary>
+            public const string Unsung = "unsung";
             readonly string id;
             public TestSinger(string id = "test", params string[] colors) {
                 this.id = id;
@@ -99,7 +101,7 @@ namespace OpenUtau.UiTest {
             public override IList<USubbank> Subbanks { get; }
             public override bool TryGetOto(string phoneme, out UOto oto) {
                 oto = new UOto();
-                return true;
+                return phoneme != Unsung;
             }
             // The phonemizer sings each lyric as it is.
             public override bool TryGetMappedOto(string phoneme, int tone, string color, out UOto oto) {
@@ -980,7 +982,7 @@ namespace OpenUtau.UiTest {
         }
 
         static JsonElement Snapshot() {
-            using var json = JsonDocument.Parse(EmbeddedMix.Snapshot(Current, false).json);
+            using var json = JsonDocument.Parse(EmbeddedMix.Snapshot(Current, false));
             return json.RootElement.Clone();
         }
 
@@ -1312,15 +1314,13 @@ namespace OpenUtau.UiTest {
                 DocManager.Inst.EndUndoGroup();
                 DocManager.Inst.FlushValidation();
 
-                var (text, rendering) = EmbeddedMix.Snapshot(Current, true);
-
-                using var json = JsonDocument.Parse(text);
+                using var json = JsonDocument.Parse(EmbeddedMix.Snapshot(Current, true));
                 var root = json.RootElement;
+                int rendering = root.GetProperty("rendering").GetInt32();
                 Assert.Equal(2, root.GetProperty("tracks").GetArrayLength());
                 Assert.Equal("", root.GetProperty("tracks")[0].GetProperty("singer").GetString());
                 // The edited part waits for its phonemes, and a part is listed only once it has audio.
                 Assert.InRange(rendering, 1, 3);
-                Assert.Equal(rendering, root.GetProperty("rendering").GetInt32());
                 Assert.Equal(3 - rendering, root.GetProperty("parts").GetArrayLength());
                 Assert.False(root.GetProperty("saved").GetBoolean());
                 var song = root.GetProperty("song");
@@ -1344,17 +1344,17 @@ namespace OpenUtau.UiTest {
                 Assert.Equal(480, notes[1].GetProperty("duration").GetInt32());
                 Assert.Equal(61, notes[1].GetProperty("tone").GetInt32());
 
-                using var unchanged = JsonDocument.Parse(EmbeddedMix.Snapshot(Current, false).json);
+                using var unchanged = JsonDocument.Parse(EmbeddedMix.Snapshot(Current, false));
                 Assert.False(unchanged.RootElement.TryGetProperty("song", out _));
                 // The song names a singer by its ID, as the USTX does.
                 string withSinger = "";
-                TrackBarTest.WithInstalled(new TestSinger(), () => withSinger = EmbeddedMix.Snapshot(Current, true).json);
+                TrackBarTest.WithInstalled(new TestSinger(), () => withSinger = EmbeddedMix.Snapshot(Current, true));
                 using var named = JsonDocument.Parse(withSinger);
                 Assert.Equal("test", named.RootElement.GetProperty("song").GetProperty("tracks")[1].GetProperty("singer").GetString());
                 // A singer that isn't installed keeps the ID its file named, as loading the file leaves it.
                 DocManager.Inst.ApplyTransientDocEdit(doc => ProjectDocReducers.UpdateTrack(doc, doc.Tracks[1].Id,
                     track => track with { SingerId = "missing-singer" }));
-                using var missing = JsonDocument.Parse(EmbeddedMix.Snapshot(Current, true).json);
+                using var missing = JsonDocument.Parse(EmbeddedMix.Snapshot(Current, true));
                 Assert.Equal("missing-singer",
                     missing.RootElement.GetProperty("song").GetProperty("tracks")[1].GetProperty("singer").GetString());
                 Assert.Equal("", missing.RootElement.GetProperty("tracks")[1].GetProperty("singer").GetString());
@@ -1404,8 +1404,6 @@ namespace OpenUtau.UiTest {
 
                     var failed = Snapshot();
                     Assert.Equal((0, waiting), (failed.GetProperty("rendering").GetInt32(), failed.GetProperty("failed").GetInt32()));
-                    // Still read again while they wait, as a phrase build can land after the failure and tells nothing.
-                    Assert.Equal(waiting, EmbeddedMix.Snapshot(Current, false).waiting);
                     // The part the pass left keeps its last audio, marked outdated.
                     var left = failed.GetProperty("parts")[0];
                     Assert.Equal(before, left.GetProperty("audioHash").GetString());
@@ -1469,6 +1467,111 @@ namespace OpenUtau.UiTest {
                 Assert.Equal(before, current.GetProperty("audioHash").GetString());
                 AssertCurrent(current);
                 Assert.NotEqual(outdated.GetRawText(), current.GetRawText());
+            });
+        }
+
+        // Collects the snapshots the application is sent while the test runs, with no render pass to tell of anything,
+        // so that only the edits, the phonemes and the phrase builds can bring one.
+        static void WithSnapshotsSent(Action<Func<Func<JsonElement, bool>, JsonElement>> test) {
+            var ready = typeof(EmbeddedHost).GetField("ready", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var prefs = Core.Util.Preferences.Default;
+            bool preRender = prefs.PreRender;
+            var sent = new List<JsonElement>();
+            JsonElement Until(Func<JsonElement, bool> wanted) {
+                var clock = Stopwatch.StartNew();
+                while (sent.Count == 0 || !wanted(sent[^1])) {
+                    Assert.True(clock.Elapsed < TimeSpan.FromSeconds(5),
+                        $"The application wasn't told. The last of {sent.Count}: {(sent.Count > 0 ? sent[^1] : default)}");
+                    Thread.Sleep(10);
+                    HeadlessUi.Flush();
+                }
+                return sent[^1];
+            }
+            ready.SetValue(null, true);
+            prefs.PreRender = false;
+            try {
+                EmbeddedMix.Listen(text => {
+                    using var json = JsonDocument.Parse(text);
+                    sent.Add(json.RootElement.Clone());
+                });
+                test(Until);
+            } finally {
+                EmbeddedMix.Listen(null);
+                prefs.PreRender = preRender;
+                ready.SetValue(null, false);
+            }
+        }
+
+        // Lets the wait between songs pass, so the next edit's snapshot is posted, not left to a timer, which only a
+        // main loop runs.
+        static void LetSongsPass() => Thread.Sleep(150);
+
+        static int Number(JsonElement snapshot, string name) => snapshot.GetProperty(name).GetInt32();
+
+        // Whether every part is current or silent. An edit can have OpenUtau build the other parts' phrases again too.
+        static bool Settled(JsonElement snapshot) => Number(snapshot, "rendering") == 0 && Number(snapshot, "failed") == 0;
+
+        static bool Outdated(JsonElement snapshot) => snapshot.GetProperty("parts")[0].TryGetProperty("outdated", out _);
+
+        [Fact]
+        public void TheAppIsToldWhenAPhraseBuildMakesAnUndonePartCurrent() {
+            var project = Renderable(Project(out var first, out _));
+            WithPianoRoll(project, first, pianoRoll => {
+                RenderAll();
+                WithSnapshotsSent(until => {
+                    var before = until(Settled).GetProperty("parts")[0].GetProperty("audioHash").GetString();
+                    LetSongsPass();
+                    ChangeLyric(first, "la");
+                    until(Outdated);
+                    WaitForPhonemes();
+
+                    LetSongsPass();
+                    DocManager.Inst.Undo();
+
+                    var current = until(s => Settled(s) && !Outdated(s));
+                    Assert.Equal(before, current.GetProperty("parts")[0].GetProperty("audioHash").GetString());
+                });
+            });
+        }
+
+        [Fact]
+        public void TheAppIsToldWhenAPhraseBuildLandsAfterTheRenderPassFailed() {
+            var project = Renderable(Project(out var first, out _));
+            WithPianoRoll(project, first, pianoRoll => {
+                RenderAll();
+                WithSnapshotsSent(until => {
+                    until(Settled);
+                    LetSongsPass();
+                    ChangeLyric(first, "la");
+                    until(Outdated);
+                    WaitForPhonemes();
+
+                    LetSongsPass();
+                    DocManager.Inst.Undo();
+                    DocManager.Inst.ExecuteCmd(new ToastNotification("Pianoroll", "Failed to pre-render.", "errors.failed.prerender"));
+
+                    until(s => Settled(s) && !Outdated(s));
+                });
+            });
+        }
+
+        [Fact]
+        public void TheAppIsToldWhenAnEditLeavesAPartNothingToSing() {
+            var project = Renderable(Project(out var first, out _));
+            WithPianoRoll(project, first, pianoRoll => {
+                RenderAll();
+                WithSnapshotsSent(until => {
+                    Assert.Equal(3, until(Settled).GetProperty("parts").GetArrayLength());
+
+                    LetSongsPass();
+                    DocManager.Inst.StartUndoGroup("test");
+                    foreach (var note in Live(first).Notes) {
+                        DocManager.Inst.ExecuteCmd(new ChangeNoteLyricCommand(first.Id, note.Id, TestSinger.Unsung));
+                    }
+                    DocManager.Inst.EndUndoGroup();
+
+                    until(s => Settled(s) && s.GetProperty("parts").GetArrayLength() == 2);
+                });
             });
         }
 
@@ -2046,12 +2149,12 @@ namespace OpenUtau.UiTest {
             Assert.Equal(new[] { "" }, opened.files);
             Assert.Empty(Current.Parts);
             Assert.Contains(HeadlessUi.Errors.Snapshot(), error => error.Contains(path));
-            using var snapshot = JsonDocument.Parse(EmbeddedMix.Snapshot(Current, false).json);
+            using var snapshot = JsonDocument.Parse(EmbeddedMix.Snapshot(Current, false));
             Assert.Equal(path, snapshot.RootElement.GetProperty("unopened").GetString());
 
             OpenAndWait(Saved(folder, "song.ustx"));
             Assert.Null(EmbeddedHost.Unopened);
-            using var next = JsonDocument.Parse(EmbeddedMix.Snapshot(Current, false).json);
+            using var next = JsonDocument.Parse(EmbeddedMix.Snapshot(Current, false));
             Assert.False(next.RootElement.TryGetProperty("unopened", out _));
         });
 

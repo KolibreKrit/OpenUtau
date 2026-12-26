@@ -81,6 +81,15 @@ namespace OpenUtau.Test.App {
             Assert.Empty(unsung);
         }
 
+        // BankOf deletes the folder. The singer's file watcher reloads it for that, or for the files just written, and
+        // a reload clears its ID.
+        sealed class LoadedOnce : ClassicSinger {
+            public LoadedOnce(Voicebank voicebank) : base(voicebank) { }
+            public override void Reload() {
+                if (!Loaded) base.Reload();
+            }
+        }
+
         // A bank of the aliases given and no others.
         static ClassicSinger BankOf(params string[] aliases) {
             var folder = Path.Combine(Path.GetTempPath(), "ImportSingers-" + Guid.NewGuid());
@@ -91,7 +100,7 @@ namespace OpenUtau.Test.App {
             try {
                 var voicebank = new Voicebank { File = Path.Combine(folder, "character.txt"), BasePath = Path.GetTempPath() };
                 VoicebankLoader.LoadVoicebank(voicebank);
-                var singer = new ClassicSinger(voicebank);
+                var singer = new LoadedOnce(voicebank);
                 singer.EnsureLoaded();
                 return singer;
             } finally {

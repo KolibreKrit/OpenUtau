@@ -130,8 +130,9 @@ namespace OpenUtau.Core.DawIntegration {
         /// <summary>
         /// Reads where a voice part's audio has got without waiting for the phonemizer, a phrase build or a render.
         /// Runs on the document thread once the project is validated, so the part's phonemes and phrases follow its
-        /// last edit. A part waiting for any of those is <see cref="PartState.Rendering"/>, and nothing tells when its
-        /// phrase build lands, so a caller waiting for it reads again.
+        /// last edit. A part waiting for any of those is <see cref="PartState.Rendering"/>. A caller waiting for it reads
+        /// again at <see cref="PhonemizedNotification"/>, <see cref="PhrasesBuiltNotification"/> and
+        /// <see cref="PartRenderedNotification"/>.
         /// </summary>
         public static PartAudio ReadPart(Doc.ProjectDoc project, Doc.VoicePartDoc part, MixPlanner planner) {
             if (Util.Preferences.Default.SkipRenderingMutedTracks && project.GetTrackByNo(part.TrackNo)?.Muted == true) {
