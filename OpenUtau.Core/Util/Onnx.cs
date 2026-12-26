@@ -103,6 +103,10 @@ namespace OpenUtau.Core {
                 var found = env.GetEpDevices()
                     .Where(device => string.Equals(device.EpName, WebGpuEpName, StringComparison.OrdinalIgnoreCase))
                     .ToList();
+                if (found.Count == 0 && GpuFilter != null) {
+                    Log.Information("WebGPU runner is not available: ONNX Runtime has none built in, and the plugin is never loaded in a host.");
+                    return false;
+                }
                 if (found.Count == 0) {
                     string? libraryPath = findWebGpuLibrary();
                     if (libraryPath == null) {
@@ -168,22 +172,25 @@ namespace OpenUtau.Core {
             return webGpuReady;
         }
 
-        /// <summary>When set, sessions run on this runner whatever the preferences say for it or for one kind of work, and it is the only option.
-        /// A host that runs OpenUtau inside its own process sets it to "CPU": a GPU runner's native failures, such as
-        /// the WebGPU plugin's aborts, can't be caught, and would end the host's process too. Set it before anything
-        /// reads the preferences, so the WebGPU plugin is never registered.</summary>
-        public static string? RunnerOverride { get; set; }
+        /// <summary>When set, says whether a workload, null for work without one, may use a GPU runner that the
+        /// preferences choose for it. What it refuses runs on the CPU. A host that runs OpenUtau inside its own process
+        /// sets it: a GPU runner's native failure can't be caught, and would end the host's process too. While it is set
+        /// the WebGPU plugin, which aborts on tensors made here (microsoft/onnxruntime#33557), is never loaded, and only
+        /// ONNX Runtime's built-in WebGPU counts. Set it before anything reads the preferences.</summary>
+        public static Func<string?, string, bool>? GpuFilter { get; set; }
 
-        /// <summary>Whether a saved runner preference stays as it is. While <see cref="RunnerOverride"/> is set it
+        /// <summary>Whether a workload may use a runner. The CPU is always allowed.</summary>
+        private static bool IsAllowed(string? workloadId, string runner) {
+            return runner == CpuRunner || GpuFilter == null || GpuFilter(workloadId, runner);
+        }
+
+        /// <summary>Whether a saved runner preference stays as it is. While <see cref="GpuFilter"/> is set it
         /// always does, so a host that shares OpenUtau's preferences never clears the runner chosen there.</summary>
         public static bool KeepsRunnerPreference(string runner) {
-            return RunnerOverride != null || getRunnerOptions().Contains(runner);
+            return GpuFilter != null || getRunnerOptions().Contains(runner);
         }
 
         public static List<string> getRunnerOptions() {
-            if (RunnerOverride != null) {
-                return new List<string> { RunnerOverride };
-            }
             if (OS.IsWindows()) {
 #if ONNXRUNTIME_CUDA
                 return cudaAvailable
@@ -301,15 +308,13 @@ namespace OpenUtau.Core {
             return (defaultRunnerPref, defaultDeviceIdPref);
         }
 
-        private static string GetAvailableRunner(IReadOnlyList<string> runnerOptions, string? requestedRunner) {
-            if (RunnerOverride != null) {
-                return RunnerOverride;
-            }
+        private static string GetAvailableRunner(
+            IReadOnlyList<string> runnerOptions, string? requestedRunner, string? workloadId) {
             string runner = string.IsNullOrEmpty(requestedRunner)
                 ? (runnerOptions.Count > 0 ? runnerOptions[0] : CpuRunner)
                 : requestedRunner;
             if (runnerOptions.Contains(runner)) {
-                return runner;
+                return IsAllowed(workloadId?.Trim(), runner) ? runner : CpuRunner;
             }
             // Happens after a runner is dropped, e.g. CoreML on macOS, or while a GPU driver is missing.
             // Logged once, because this runs for every DiffSinger inference.
@@ -329,7 +334,7 @@ namespace OpenUtau.Core {
             OnnxWorkloadDescriptor? descriptor) {
             var (requestedRunner, requestedDeviceId) = GetRequestedTarget(
                 defaultRunnerPref, defaultDeviceIdPref, workloadConfigs, workloadId, descriptor);
-            string runner = GetAvailableRunner(runnerOptions, requestedRunner);
+            string runner = GetAvailableRunner(runnerOptions, requestedRunner, workloadId);
             if (!BackendSupportsDeviceSelection(runner)) {
                 return new OnnxResolvedTarget(runner, 0);
             }
@@ -349,7 +354,7 @@ namespace OpenUtau.Core {
                 Preferences.Default.OnnxGpu,
                 Preferences.Default.OnnxWorkloads,
                 workloadId,
-                descriptor).runner);
+                descriptor).runner, workloadId);
         }
 
         public static OnnxResolvedTarget ResolveDefaultTarget() {
@@ -385,8 +390,8 @@ namespace OpenUtau.Core {
             var configs = Preferences.Default.OnnxWorkloads;
             if (configs != null) {
                 foreach (var kvp in configs) {
-                    if (kvp.Value != null && kvp.Value.Enabled && kvp.Value.Runner == DirectMlRunner) {
-                        return getRunnerOptions().Contains(DirectMlRunner);
+                    if (kvp.Value != null && kvp.Value.Enabled && ResolveRunner(kvp.Key) == DirectMlRunner) {
+                        return true;
                     }
                 }
             }
