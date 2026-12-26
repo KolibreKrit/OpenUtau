@@ -4,6 +4,11 @@ using OpenUtau.Core.Util;
 using Xunit;
 
 namespace OpenUtau.Core {
+    // OnnxWorkloadTest clears the registry and expects the default GPU filter. Run its
+    // collection apart from the embedding tests that read the registry or replace the filter.
+    [CollectionDefinition(nameof(OnnxWorkloadRegistry), DisableParallelization = true)]
+    public sealed class OnnxWorkloadCollection { }
+
     /// <summary>
     /// A host that runs OpenUtau inside its own process can't survive a GPU runner's native aborts, so it says which
     /// work may use which runner. What it refuses must run on the CPU without clearing the saved preference, since the
