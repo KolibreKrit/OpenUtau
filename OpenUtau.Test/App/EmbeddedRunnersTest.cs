@@ -8,6 +8,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using OpenUtau.App.Embedding;
+using OpenUtau.Classic;
 using OpenUtau.Classic.Hifisampler;
 using OpenUtau.Core;
 using OpenUtau.Core.DiffSinger;
@@ -44,7 +45,8 @@ namespace OpenUtau.Test.App {
 
     /// <summary>
     /// Runs each workload <see cref="EmbeddedRunners"/> allows on the GPU, at the same time and with its sessions closed
-    /// and opened between, as pitch, rendering and memory clearing overlap in the piano roll. A native abort ends the
+    /// and opened between, as pitch, rendering and memory clearing overlap in the piano roll. WORLDLINE-R2 runs
+    /// HifiSampler's vocoder too, in a session of its own for each phrase, several at once. A native abort ends the
     /// test process. OPENUTAU_TEST_SINGERS holds DiffSinger voicebanks with pitch and variance models, best two or more,
     /// OPENUTAU_TEST_VOCODER the unpacked pc_nsf_hifigan package. OPENUTAU_TEST_SECONDS is how long it runs, 20 by default.
     /// </summary>
@@ -62,6 +64,7 @@ namespace OpenUtau.Test.App {
             Directory.CreateDirectory(PathManager.Inst.DependencyPath);
             Directory.CreateDirectory(PathManager.Inst.CachePath);
             Directory.CreateSymbolicLink(package, Path.GetFullPath(vocoder));
+            string classicBank = Path.Combine(PathManager.Inst.CachePath, "classic-" + Guid.NewGuid());
             Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
             double seconds = double.TryParse(Environment.GetEnvironmentVariable("OPENUTAU_TEST_SECONDS"), out var asked) ? asked : 20;
             var prefs = Preferences.Default;
@@ -84,11 +87,15 @@ namespace OpenUtau.Test.App {
                 }
                 var renderer = new DiffSingerRenderer();
                 var phrases = Phrases(singers[0], renderer);
+                ToolsManager.Inst.Initialize();
+                var worldline = new WorldlineRenderer(version: 20);
+                var classicPhrases = Phrases(ClassicBank(classicBank), worldline);
 
                 prefs.OnnxRunner = Onnx.CpuRunner;
                 var clock = Stopwatch.StartNew();
                 var cpu = phrases.Select(phrase => Render(renderer, phrase)).ToArray();
                 double cpuSeconds = clock.Elapsed.TotalSeconds;
+                cpu = cpu.Concat(classicPhrases.Select(phrase => Render(worldline, phrase))).ToArray();
                 singers[0].FreeMemory();
                 prefs.OnnxRunner = Onnx.WebGpuRunner;
                 Assert.All(EmbeddedRunners.VerifiedWorkloads, workload => Assert.True(Onnx.IsWebGpuRunner(workload), workload));
@@ -96,12 +103,13 @@ namespace OpenUtau.Test.App {
                 clock.Restart();
                 var gpu = phrases.Select(phrase => Render(renderer, phrase)).ToArray();
                 double gpuSeconds = clock.Elapsed.TotalSeconds;
+                gpu = gpu.Concat(classicPhrases.Select(phrase => Render(worldline, phrase))).ToArray();
                 // Newly opened sessions draw the same noise on either runner, so the two sing the same samples.
                 var likeness = cpu.Zip(gpu, (c, g) => Level(c) - Level(c.Zip(g, (x, y) => x - y).ToArray())).ToArray();
                 Assert.All(likeness, dB => Assert.True(dB > 40, $"{dB:0.0} dB"));
 
                 var end = DateTime.UtcNow.AddSeconds(seconds);
-                int renders = 0, interrupted = 0, pitches = 0, syntheses = 0, clears = 0;
+                int renders = 0, classicRenders = 0, interrupted = 0, pitches = 0, syntheses = 0, clears = 0;
                 Task Loop(Action<Random> step) => Task.Factory.StartNew(() => {
                     var random = new Random(Environment.CurrentManagedThreadId);
                     while (DateTime.UtcNow < end) step(random);
@@ -131,21 +139,28 @@ namespace OpenUtau.Test.App {
                         }),
                     };
                 });
-                await Task.WhenAll(loops.Append(Loop(random => {
+                // Each phrase has a loop of its own, as they share no cache file, and opens and closes a session each time.
+                var classicLoops = classicPhrases.Take(3).Select(phrase => Loop(random => {
+                    Level(Render(worldline, phrase));
+                    Interlocked.Increment(ref classicRenders);
+                    Thread.Sleep(random.Next(500, 1500));
+                }));
+                await Task.WhenAll(loops.Concat(classicLoops).Append(Loop(random => {
                     int frames = random.Next(20, 400);
                     var mel = Enumerable.Range(0, frames).Select(_ => Enumerable.Range(0, 128).Select(_ => -6f + random.NextSingle()).ToArray()).ToArray();
                     Level(HifiVocoder.Instance.Synthesize(mel, Enumerable.Repeat(220.0, frames).ToArray()));
                     Interlocked.Increment(ref syntheses);
                 })).ToArray());
                 TestContext.Current.SendDiagnosticMessage(
-                    $"{singers.Length} voicebanks: {renders} renders, {interrupted} interrupted, {pitches} pitches, {syntheses} syntheses, {clears} clears in {seconds} s. "
+                    $"{singers.Length} voicebanks: {renders} renders, {interrupted} interrupted, {classicRenders} WORLDLINE-R2 renders, {pitches} pitches, {syntheses} syntheses, {clears} clears in {seconds} s. "
                     + $"The six phrases took {cpuSeconds:0.0} s on the CPU, {gpuSeconds:0.0} s on the GPU. "
                     + $"They differ by {-likeness.Min():0} dB at most.");
                 Assert.Empty(fallbacks.Messages);
-                Assert.True(renders > 0 && pitches > 0 && syntheses > 0 && clears > 0);
+                Assert.True(renders > 0 && classicRenders > 0 && pitches > 0 && syntheses > 0 && clears > 0);
             } finally {
                 Log.Logger = log;
                 Directory.Delete(package);
+                if (Directory.Exists(classicBank)) Directory.Delete(classicBank, true);
                 (prefs.AdditionalSingerPath, prefs.OnnxRunner, prefs.OnnxWorkloads, prefs.DiffSingerTensorCache, Onnx.GpuFilter) = was;
             }
         }
@@ -159,8 +174,23 @@ namespace OpenUtau.Test.App {
             }
         }
 
-        static float[] Render(DiffSingerRenderer renderer, RenderPhrase phrase) {
-            foreach (var kept in Directory.GetFiles(PathManager.Inst.CachePath, $"ds-{phrase.hash:x16}-*.wav")) File.Delete(kept);
+        /// <summary>A classic voicebank that sings "a" from a second of a steady tone.</summary>
+        static ClassicSinger ClassicBank(string folder) {
+            Directory.CreateDirectory(folder);
+            File.WriteAllText(Path.Combine(folder, "character.txt"), "name=Tone\n");
+            File.WriteAllText(Path.Combine(folder, "oto.ini"), "a.wav=a,50,100,-800,60,20\n");
+            OpenUtau.Core.Format.Wave.WriteMono16Wav(Path.Combine(folder, "a.wav"), Enumerable.Range(0, 44100).Select(i =>
+                (float)Enumerable.Range(1, 12).Sum(k => 0.2 / k * Math.Sin(2 * Math.PI * 220 * k * i / 44100))).ToArray());
+            var voicebank = new Voicebank { File = Path.Combine(folder, "character.txt"), BasePath = PathManager.Inst.CachePath };
+            VoicebankLoader.LoadVoicebank(voicebank);
+            var singer = new ClassicSinger(voicebank);
+            singer.EnsureLoaded();
+            Assert.True(singer.Loaded);
+            return singer;
+        }
+
+        static float[] Render(IRenderer renderer, RenderPhrase phrase) {
+            foreach (var kept in Directory.GetFiles(PathManager.Inst.CachePath, $"*-{phrase.hash:x16}*.wav")) File.Delete(kept);
             return renderer.Render(phrase, new Progress(phrase.phones.Length), 0, new CancellationTokenSource(), false).samples;
         }
 
