@@ -335,6 +335,8 @@ namespace OpenUtau.App.Embedding {
                     // A read-only roll with toolbars can be shorter than the editing zoom allows.
                     // NotesCanvas leaves two points between notes. Keep at least one for the note.
                     const double minimumRow = 3, bendRoom = 5;
+                    double inset = Math.Min(0.5, minimumRow * bendRoom / vm.Bounds.Height);
+                    middle = Math.Clamp(middle, inset, 1 - inset);
                     double room = vm.Bounds.Height * Math.Min(middle, 1 - middle);
                     vm.TrackHeight = Math.Clamp(room / bendRoom, minimumRow, trackHeight);
                 }

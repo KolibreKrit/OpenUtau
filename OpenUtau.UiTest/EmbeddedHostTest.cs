@@ -253,16 +253,19 @@ namespace OpenUtau.UiTest {
                 HeadlessUi.Flush();
                 var zoom = upper.TickWidth;
                 var left = upper.TickOffset;
-                const string plan = "steer=1\tpitch=1\tmiddle=0.38\tscroll=smooth\tbar=2\tswitches=0:";
                 try {
                     for (int run = 0; run < 2; run++) {
+                        var middle = run == 0 ? "0.38" : "0.142";
+                        var plan = $"steer=1\tpitch=1\tmiddle={middle}\tscroll=smooth\tbar=2\tswitches=0:";
                         a.Begin(run == 0);
                         b.Begin(run == 0);
                         HeadlessUi.Flush();
                         a.Update(plan + "1", 2);
                         b.Update(plan + "2", 2, (0, 8));
                         HeadlessUi.Flush();
-                        Assert.True(lower.ViewportTracks * 0.38 >= 4.49, $"Only {lower.ViewportTracks * 0.38} semitones above the centre");
+                        // Notes span C4 to E4. Leave room for a 2.5-semitone bend above E4.
+                        var high = lower.PointToToneDouble(new Avalonia.Point());
+                        Assert.True(high >= 66.5, $"The top of the roll cuts the bend at {high}");
                         Assert.Equal(first.Id, upper.PartId);
                         Assert.Equal(1, lower.CurrentPartDoc!.TrackNo);
                         a.Update(plan + "1", Current.TimeAxis.TickPosToMsPos(later.position) / 1000.0);
