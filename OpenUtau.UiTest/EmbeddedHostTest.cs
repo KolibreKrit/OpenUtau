@@ -221,6 +221,57 @@ namespace OpenUtau.UiTest {
         });
 
         [Fact]
+        public void TwoShowcaseRollsKeepIndependentParts() {
+            var project = Project(out var first, out var later);
+            WithPianoRoll(project, first, top => {
+                var bottom = new PianoRoll(Task.Run(() => new PianoRollViewModel()).Result);
+                bottom.InitializePianoRollWindowAsync();
+                bottom.ViewModel.PlaybackViewModel = new PlaybackViewModel();
+                var window = new Window { Width = 1200, Height = 400, Content = bottom };
+                window.Show();
+                HeadlessUi.Flush();
+                var a = new EmbeddedShowcase(top);
+                var b = new EmbeddedShowcase(bottom);
+                var upper = top.ViewModel.NotesViewModel;
+                var lower = bottom.ViewModel.NotesViewModel;
+                var zoom = upper.TickWidth;
+                var left = upper.TickOffset;
+                const string plan = "steer=1\tscroll=smooth\tbar=2\tswitches=0:";
+                try {
+                    for (int run = 0; run < 2; run++) {
+                        a.Begin(true);
+                        b.Begin(true);
+                        HeadlessUi.Flush();
+                        a.Update(plan + "1", 2);
+                        b.Update(plan + "2", 2);
+                        HeadlessUi.Flush();
+                        Assert.Equal(first.Id, upper.PartId);
+                        Assert.Equal(1, lower.CurrentPartDoc!.TrackNo);
+                        a.Update(plan + "1", Current.TimeAxis.TickPosToMsPos(later.position) / 1000.0);
+                        HeadlessUi.Flush();
+                        Assert.Equal(later.Id, upper.PartId);
+                        Assert.Equal(1, lower.CurrentPartDoc!.TrackNo);
+                        b.End();
+                        a.End();
+                        HeadlessUi.Flush();
+                        Assert.Equal(first.Id, upper.PartId);
+                        Assert.Equal(zoom, upper.TickWidth, 6);
+                        Assert.Equal(left, upper.TickOffset, 6);
+                    }
+                } finally {
+                    b.End();
+                    a.End();
+                    window.Close();
+                    DocManager.Inst.RemoveSubscriber(bottom);
+                    DocManager.Inst.RemoveSubscriber(bottom.ViewModel);
+                    DocManager.Inst.RemoveSubscriber(lower);
+                    DocManager.Inst.RemoveSubscriber(bottom.ViewModel.CurveViewModel);
+                    DocManager.Inst.RemoveSubscriber(bottom.ViewModel.PlaybackViewModel);
+                }
+            });
+        }
+
+        [Fact]
         public void ShowcaseFollowsTheFinalPitchOfTheVisiblePart() {
             var project = Renderable(Project(out var first, out _));
             WithPianoRoll(project, first, roll => {

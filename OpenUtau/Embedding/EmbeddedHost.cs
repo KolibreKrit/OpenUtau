@@ -240,9 +240,7 @@ namespace OpenUtau.App.Embedding {
                     status.Text = $"OpenUtau couldn't start. {failure?.Message}";
                     return;
                 }
-                pianoRoll = new PianoRoll(viewModel);
-                pianoRoll.InitializePianoRollWindowAsync();
-                pianoRoll.ViewModel.PlaybackViewModel = new PlaybackViewModel();
+                pianoRoll = CreateRoll(viewModel);
                 DocManager.Inst.AddSubscriber(new RemapVoiceColors());
                 var bar = trackBar = new TrackBar(ShowTrack);
                 DockPanel.SetDock(bar, Dock.Top);
@@ -974,6 +972,17 @@ namespace OpenUtau.App.Embedding {
 
         static EmbeddedShowcase? showcase;
         static string showcasePlan = "";
+        static PianoRoll? duetRoll;
+        static EmbeddedShowcase? duet;
+        static string duetPlan = "";
+        static bool hideStageChrome;
+
+        static PianoRoll CreateRoll(PianoRollViewModel model) {
+            var roll = new PianoRoll(model);
+            roll.InitializePianoRollWindowAsync();
+            roll.ViewModel.PlaybackViewModel = new PlaybackViewModel();
+            return roll;
+        }
 
         /// <summary>Colours the piano roll as the application's UTF-8 JSON <see cref="HostTheme"/> says until the next
         /// call, or for null with the theme OpenUtau's preferences name. The preferences, which the standalone OpenUtau
@@ -998,22 +1007,44 @@ namespace OpenUtau.App.Embedding {
             if (!ready || pianoRoll == null || showcase != null) throw new InvalidOperationException("Piano roll isn't ready");
             trackBarVisible = trackBar?.IsVisible ?? false;
             showcase = new EmbeddedShowcase(pianoRoll);
-            showcase.Begin(hideChrome != 0);
+            hideStageChrome = hideChrome != 0;
+            showcase.Begin(hideStageChrome);
             if (hideChrome != 0 && trackBar != null) trackBar.IsVisible = false;
         });
 
         /// <summary>Accepts the host's instance plan, using the Showcase script's tab-separated fields.</summary>
         [UnmanagedCallersOnly]
         public static int UpdateShowcase(IntPtr plan) => Guard("update showcase", () => {
-            showcasePlan = Utf8(plan) ?? "";
+            var plans = (Utf8(plan) ?? "").Split('\n');
+            showcasePlan = plans[0];
+            if (plans.Length == 1) return;
+            if (plans.Length != 3 || editor == null || pianoRoll == null || showcase == null)
+                throw new InvalidOperationException("Invalid duet layout");
+            var bounds = plans[2].Split(':');
+            int height = int.Parse(bounds[0]), offset = int.Parse(bounds[1]);
+            if (height <= 0 || offset < height) throw new InvalidOperationException("Invalid duet bounds");
+            duetPlan = plans[1];
+            if (duet == null) {
+                duetRoll ??= CreateRoll(new PianoRollViewModel());
+                duetRoll.IsHitTestVisible = false;
+                if (trackBar != null) trackBar.IsVisible = false;
+                DockPanel.SetDock(pianoRoll, Dock.Top);
+                editor.Children.Add(duetRoll);
+                duet = new EmbeddedShowcase(duetRoll);
+                duet.Begin(hideStageChrome);
+            }
+            pianoRoll.Height = height;
+            duetRoll!.Margin = new Thickness(0, offset - height, 0, 0);
         });
 
         /// <summary>Steers the roll and returns its canvas in the embedded editor's points as UTF-8 JSON.</summary>
         [UnmanagedCallersOnly]
         public static int ReadShowcase(double seconds, IntPtr function, IntPtr context) => Guard("read showcase", () => {
             if (showcase == null || editor == null) throw new InvalidOperationException("Stage hasn't begun");
-            showcase.RequestFrame(showcasePlan, seconds, editor);
-            SendText(function, context, showcase.ReadFrame());
+            showcase.RequestFrame(showcasePlan, seconds, editor, duet, duetPlan);
+            if (duet == null) SendText(function, context, showcase.ReadFrame());
+            else if (showcase.RenderedFrame.Length == 0 || duet.RenderedFrame.Length == 0) SendText(function, context, "");
+            else SendText(function, context, "[" + showcase.ReadFrame() + "," + duet.ReadFrame() + "]");
         });
 
         /// <summary>Restores the editor captured before Preview or Record, including its shown part and chrome.</summary>
@@ -1025,8 +1056,15 @@ namespace OpenUtau.App.Embedding {
             showcase = null;
             showcasePlan = "";
             if (ending == null) return;
-            try { ending.End(); }
-            finally { if (trackBar != null) trackBar.IsVisible = trackBarVisible; }
+            try { duet?.End(); }
+            finally {
+                duet = null;
+                duetPlan = "";
+                if (duetRoll != null) editor?.Children.Remove(duetRoll);
+                pianoRoll?.ClearValue(Control.HeightProperty);
+                try { ending.End(); }
+                finally { if (trackBar != null) trackBar.IsVisible = trackBarVisible; }
+            }
         }
 
         /// <summary>Moves OpenUtau's playhead to the application's play head, in milliseconds from the project's start,
@@ -1176,7 +1214,9 @@ namespace OpenUtau.App.Embedding {
             // Without a size the view's offset means nothing yet, so the tick centres whatever it shows.
             bool centre = opened || notesVm.Bounds.Width <= 0 || notesVm.Bounds.Height <= 0;
             if (opened) {
-                DocManager.Inst.ExecuteCmd(new LoadPartNotification(part.Id, part.Position + at));
+                var load = new LoadPartNotification(part.Id, part.Position + at);
+                if (frameView) DocManager.Inst.ExecuteCmd(load);
+                else notesVm.OnNext(load, false);
                 pianoRoll.AttachExpressions();
             }
             // Loading centres the tick only if the piano roll already has a size. A part already open moves only when the

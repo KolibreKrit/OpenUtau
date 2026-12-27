@@ -97,7 +97,13 @@ namespace OpenUtau.App.Embedding {
 
         // The overlay reads only the camera and clock of a batch the compositor has drawn. New host samples
         // coalesce until the next render frame, so a faster JUCE display callback cannot run ahead of the roll.
-        public void RequestFrame(string plan, double seconds, Control origin) {
+        EmbeddedShowcase? lower;
+        string lowerPlan = "";
+        (double Left, double Right)? window;
+
+        public void RequestFrame(string plan, double seconds, Control origin, EmbeddedShowcase? other = null, string otherPlan = "") {
+            lower = other;
+            lowerPlan = otherPlan;
             pendingPlan = plan;
             pendingSeconds = seconds;
             frameOrigin = origin;
@@ -108,7 +114,13 @@ namespace OpenUtau.App.Embedding {
             top.RequestAnimationFrame(_ => {
                 frameQueued = false;
                 if (!active) return;
+                window = null;
                 Update(pendingPlan, pendingSeconds);
+                if (lower != null && lower.active) {
+                    lower.frameOrigin = frameOrigin;
+                    lower.Update(lowerPlan, pendingSeconds, window);
+                    lower.canvas.InvalidateVisual();
+                }
                 canvas.InvalidateVisual();
             });
         }
@@ -232,14 +244,14 @@ namespace OpenUtau.App.Embedding {
             return pitches.Count > 0 ? (pitches.Min() + pitches.Max()) / 2.0 : null;
         }
 
-        public void Update(string plan, double seconds) {
+        public void Update(string plan, double seconds, (double Left, double Right)? sharedWindow = null) {
             if (!active) return;
             updating = true;
-            try { UpdateFrame(plan, seconds); }
+            try { UpdateFrame(plan, seconds, sharedWindow); }
             finally { updating = false; }
         }
 
-        void UpdateFrame(string plan, double seconds) {
+        void UpdateFrame(string plan, double seconds, (double Left, double Right)? sharedWindow) {
             var f = Fields(plan);
             string Get(string key, string fallback = "") => f.GetValueOrDefault(key, fallback);
             double N(string key, double fallback) => Get(key) is var v && v.Length > 0 ? Number(v) : fallback;
@@ -271,9 +283,8 @@ namespace OpenUtau.App.Embedding {
             // Under another editor, the host sends the times that editor shows above the roll's edges, so each moment
             // sits under the same moment there and the playheads line up. The roll still centres its own pitches.
             var window = Get("window").Split(':');
-            if (window.Length == 2) {
-                left = Number(window[0]);
-                right = Number(window[1]);
+            if (sharedWindow.HasValue || window.Length == 2) {
+                (left, right) = sharedWindow ?? (Number(window[0]), Number(window[1]));
                 centre = Get("scroll") == "phrases" ? Centre(track, left, right) : Centre(track, seconds - 1, seconds + 4);
             } else if (Get("scroll") == "phrases") {
                 var lines = Get("lines");
@@ -309,6 +320,7 @@ namespace OpenUtau.App.Embedding {
                 right = left + span;
                 centre = Centre(track, seconds - 1, seconds + 4);
             }
+            this.window = (left, right);
             double l = axis.MsPosToNonExactTickPos(left * 1000), r = axis.MsPosToNonExactTickPos(right * 1000);
             var shownPart = spans.FirstOrDefault(p => p.First <= tick && tick < p.End)
                 ?? spans.FirstOrDefault(p => p.First > tick && p.First < r)
@@ -365,7 +377,7 @@ namespace OpenUtau.App.Embedding {
             restoreChrome.Clear();
             var vm = roll.ViewModel.NotesViewModel;
             if (part is Guid id && vm.PartId != id && DocManager.Inst.ProjectDoc.TryGetVoicePart(id, out var shown)) {
-                DocManager.Inst.ExecuteCmd(new LoadPartNotification(id, shown.Position));
+                vm.OnNext(new LoadPartNotification(id, shown.Position), false);
                 roll.AttachExpressions();
             }
             vm.ShowFinalPitch = showFinalPitch;
