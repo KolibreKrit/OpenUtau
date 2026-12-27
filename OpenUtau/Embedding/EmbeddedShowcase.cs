@@ -332,9 +332,11 @@ namespace OpenUtau.App.Embedding {
             if (Get("pitch") == "1" && centre.HasValue) {
                 double middle = N("middle", 0.5);
                 if (lower != null || sharedWindow.HasValue) {
-                    const double bendRoom = 5;
+                    // A read-only roll with toolbars can be shorter than the editing zoom allows.
+                    // NotesCanvas leaves two points between notes. Keep at least one for the note.
+                    const double minimumRow = 3, bendRoom = 5;
                     double room = vm.Bounds.Height * Math.Min(middle, 1 - middle);
-                    vm.TrackHeight = Math.Max(vm.TrackHeightMin, Math.Min(trackHeight, room / bendRoom));
+                    vm.TrackHeight = Math.Clamp(room / bendRoom, minimumRow, trackHeight);
                 }
                 vm.TrackOffset = vm.TrackCount - 0.5 - centre.Value - middle * vm.ViewportTracks;
             }

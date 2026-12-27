@@ -256,8 +256,8 @@ namespace OpenUtau.UiTest {
                 const string plan = "steer=1\tpitch=1\tmiddle=0.38\tscroll=smooth\tbar=2\tswitches=0:";
                 try {
                     for (int run = 0; run < 2; run++) {
-                        a.Begin(true);
-                        b.Begin(true);
+                        a.Begin(run == 0);
+                        b.Begin(run == 0);
                         HeadlessUi.Flush();
                         a.Update(plan + "1", 2);
                         b.Update(plan + "2", 2, (0, 8));
