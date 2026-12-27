@@ -1012,7 +1012,8 @@ namespace OpenUtau.App.Embedding {
             if (hideChrome != 0 && trackBar != null) trackBar.IsVisible = false;
         });
 
-        /// <summary>Accepts the host's instance plan, using the Showcase script's tab-separated fields.</summary>
+        /// <summary>Accepts one UTF-8 plan with tab-separated fields. A duet sends three LF-separated lines:
+        /// the upper plan, the lower plan, then upper height:lower top in editor points.</summary>
         [UnmanagedCallersOnly]
         public static int UpdateShowcase(IntPtr plan) => Guard("update showcase", () => {
             var plans = (Utf8(plan) ?? "").Split('\n');
@@ -1038,7 +1039,9 @@ namespace OpenUtau.App.Embedding {
             duetRoll!.Margin = new Thickness(0, offset - height, 0, 0);
         });
 
-        /// <summary>Steers the roll and returns its canvas in the embedded editor's points as UTF-8 JSON.</summary>
+        /// <summary>Requests a frame at the given song time. The callback gets the last rendered view as UTF-8 JSON,
+        /// or a two-element array in upper, lower order for a duet. Canvas coordinates are in editor points.
+        /// The string is empty until every requested roll has drawn a frame.</summary>
         [UnmanagedCallersOnly]
         public static int ReadShowcase(double seconds, IntPtr function, IntPtr context) => Guard("read showcase", () => {
             if (showcase == null || editor == null) throw new InvalidOperationException("Stage hasn't begun");

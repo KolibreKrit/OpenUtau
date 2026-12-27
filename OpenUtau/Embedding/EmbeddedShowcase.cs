@@ -113,16 +113,18 @@ namespace OpenUtau.App.Embedding {
             frameQueued = true;
             top.RequestAnimationFrame(_ => {
                 frameQueued = false;
-                if (!active) return;
-                window = null;
-                Update(pendingPlan, pendingSeconds);
-                if (lower != null && lower.active) {
-                    lower.frameOrigin = frameOrigin;
-                    lower.Update(lowerPlan, pendingSeconds, window);
-                    lower.canvas.InvalidateVisual();
-                }
-                canvas.InvalidateVisual();
+                if (!active || frameOrigin == null) return;
+                DrawNext(pendingPlan, pendingSeconds, frameOrigin, null);
+                lower?.DrawNext(lowerPlan, pendingSeconds, frameOrigin, window);
             });
+        }
+
+        void DrawNext(string plan, double seconds, Control origin, (double Left, double Right)? sharedWindow) {
+            if (!active) return;
+            frameOrigin = origin;
+            window = null;
+            Update(plan, seconds, sharedWindow);
+            canvas.InvalidateVisual();
         }
 
         void DrawFrame(DrawingContext context) {

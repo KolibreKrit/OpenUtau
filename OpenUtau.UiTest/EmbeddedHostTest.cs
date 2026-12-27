@@ -175,6 +175,35 @@ namespace OpenUtau.UiTest {
             return part;
         }
 
+        static PianoRoll CreatePianoRoll() {
+            // As in OpenUtau, the view model is built off the UI thread.
+            var vm = System.Threading.Tasks.Task.Run(() => new PianoRollViewModel()).Result;
+            var pianoRoll = new PianoRoll(vm);
+            pianoRoll.InitializePianoRollWindowAsync();
+            pianoRoll.ViewModel.PlaybackViewModel = new PlaybackViewModel();
+            return pianoRoll;
+        }
+
+        static void ClosePianoRoll(Window window, PianoRoll pianoRoll) {
+            var vm = pianoRoll.ViewModel;
+            foreach (var visual in pianoRoll.GetVisualDescendants()) {
+                if (visual is ICmdSubscriber subscriber) {
+                    DocManager.Inst.RemoveSubscriber(subscriber);
+                }
+                if (visual is Control control && control.DataContext is ICmdSubscriber dcSubscriber) {
+                    DocManager.Inst.RemoveSubscriber(dcSubscriber);
+                }
+            }
+            window.Close();
+            DocManager.Inst.RemoveSubscriber(pianoRoll);
+            DocManager.Inst.RemoveSubscriber(vm);
+            DocManager.Inst.RemoveSubscriber(vm.NotesViewModel);
+            DocManager.Inst.RemoveSubscriber(vm.CurveViewModel);
+            if (vm.PlaybackViewModel != null) {
+                DocManager.Inst.RemoveSubscriber(vm.PlaybackViewModel);
+            }
+        }
+
         // Loads the project, opens a part and shows the piano roll at about the size SVCoverEditor gives it.
         // beforeShow runs while the piano roll has no size yet, as when a call queued before OpenUtau was ready runs.
         // Afterwards the project is replaced by an empty one with no changes, as other tests expect.
@@ -183,11 +212,7 @@ namespace OpenUtau.UiTest {
             InitEmbedded();
             using var singers = InstallSingers(project);
             OpenProject(project);
-            // As in OpenUtau, the view model is built off the UI thread.
-            var vm = System.Threading.Tasks.Task.Run(() => new PianoRollViewModel()).Result;
-            var pianoRoll = new PianoRoll(vm);
-            pianoRoll.InitializePianoRollWindowAsync();
-            pianoRoll.ViewModel.PlaybackViewModel = new PlaybackViewModel();
+            var pianoRoll = CreatePianoRoll();
             var window = new Window { Width = 1200, Height = 700, Content = pianoRoll };
             try {
                 DocManager.Inst.ExecuteCmd(new LoadPartNotification(part.Id, part.position));
@@ -199,22 +224,7 @@ namespace OpenUtau.UiTest {
                 // Phonemes arriving after the project is replaced would belong to no project.
                 WaitForPhonemes();
             } finally {
-                foreach (var visual in pianoRoll.GetVisualDescendants()) {
-                    if (visual is ICmdSubscriber subscriber) {
-                        DocManager.Inst.RemoveSubscriber(subscriber);
-                    }
-                    if (visual is Control control && control.DataContext is ICmdSubscriber dcSubscriber) {
-                        DocManager.Inst.RemoveSubscriber(dcSubscriber);
-                    }
-                }
-                window.Close();
-                DocManager.Inst.RemoveSubscriber(pianoRoll);
-                DocManager.Inst.RemoveSubscriber(vm);
-                DocManager.Inst.RemoveSubscriber(vm.NotesViewModel);
-                DocManager.Inst.RemoveSubscriber(vm.CurveViewModel);
-                if (vm.PlaybackViewModel != null) {
-                    DocManager.Inst.RemoveSubscriber(vm.PlaybackViewModel);
-                }
+                ClosePianoRoll(window, pianoRoll);
                 OpenProject(Core.Format.Ustx.Create());
                 HeadlessUi.Flush();
             }
@@ -224,9 +234,7 @@ namespace OpenUtau.UiTest {
         public void TwoShowcaseRollsKeepIndependentParts() {
             var project = Project(out var first, out var later);
             WithPianoRoll(project, first, top => {
-                var bottom = new PianoRoll(Task.Run(() => new PianoRollViewModel()).Result);
-                bottom.InitializePianoRollWindowAsync();
-                bottom.ViewModel.PlaybackViewModel = new PlaybackViewModel();
+                var bottom = CreatePianoRoll();
                 var window = new Window { Width = 1200, Height = 190, Content = bottom };
                 window.Show();
                 HeadlessUi.Flush();
@@ -277,12 +285,7 @@ namespace OpenUtau.UiTest {
                 } finally {
                     b.End();
                     a.End();
-                    window.Close();
-                    DocManager.Inst.RemoveSubscriber(bottom);
-                    DocManager.Inst.RemoveSubscriber(bottom.ViewModel);
-                    DocManager.Inst.RemoveSubscriber(lower);
-                    DocManager.Inst.RemoveSubscriber(bottom.ViewModel.CurveViewModel);
-                    DocManager.Inst.RemoveSubscriber(bottom.ViewModel.PlaybackViewModel);
+                    ClosePianoRoll(window, bottom);
                 }
             });
         }
