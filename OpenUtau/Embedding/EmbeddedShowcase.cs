@@ -97,7 +97,13 @@ namespace OpenUtau.App.Embedding {
 
         // The overlay reads only the camera and clock of a batch the compositor has drawn. New host samples
         // coalesce until the next render frame, so a faster JUCE display callback cannot run ahead of the roll.
-        public void RequestFrame(string plan, double seconds, Control origin) {
+        EmbeddedShowcase? lower;
+        string lowerPlan = "";
+        (double Left, double Right)? window;
+
+        public void RequestFrame(string plan, double seconds, Control origin, EmbeddedShowcase? other = null, string otherPlan = "") {
+            lower = other;
+            lowerPlan = otherPlan;
             pendingPlan = plan;
             pendingSeconds = seconds;
             frameOrigin = origin;
@@ -107,10 +113,18 @@ namespace OpenUtau.App.Embedding {
             frameQueued = true;
             top.RequestAnimationFrame(_ => {
                 frameQueued = false;
-                if (!active) return;
-                Update(pendingPlan, pendingSeconds);
-                canvas.InvalidateVisual();
+                if (!active || frameOrigin == null) return;
+                DrawNext(pendingPlan, pendingSeconds, frameOrigin, null);
+                lower?.DrawNext(lowerPlan, pendingSeconds, frameOrigin, window);
             });
+        }
+
+        void DrawNext(string plan, double seconds, Control origin, (double Left, double Right)? sharedWindow) {
+            if (!active) return;
+            frameOrigin = origin;
+            window = null;
+            Update(plan, seconds, sharedWindow);
+            canvas.InvalidateVisual();
         }
 
         void DrawFrame(DrawingContext context) {
@@ -232,18 +246,18 @@ namespace OpenUtau.App.Embedding {
             return pitches.Count > 0 ? (pitches.Min() + pitches.Max()) / 2.0 : null;
         }
 
-        public void Update(string plan, double seconds) {
+        public void Update(string plan, double seconds, (double Left, double Right)? sharedWindow = null) {
             if (!active) return;
             updating = true;
-            try { UpdateFrame(plan, seconds); }
+            try { UpdateFrame(plan, seconds, sharedWindow); }
             finally { updating = false; }
         }
 
-        void UpdateFrame(string plan, double seconds) {
+        void UpdateFrame(string plan, double seconds, (double Left, double Right)? sharedWindow) {
             var f = Fields(plan);
             string Get(string key, string fallback = "") => f.GetValueOrDefault(key, fallback);
             double N(string key, double fallback) => Get(key) is var v && v.Length > 0 ? Number(v) : fallback;
-            if (Get("steer") != "1") return;
+            if (Get("steer") != "1" && roll.ViewModel.NotesViewModel.CurrentPartDoc != null) return;
             trace = Get("trace") == "1";
             roll.ViewModel.NotesViewModel.ShowFinalPitch = trace || showFinalPitch;
             inputHostSeconds = seconds;
@@ -271,9 +285,8 @@ namespace OpenUtau.App.Embedding {
             // Under another editor, the host sends the times that editor shows above the roll's edges, so each moment
             // sits under the same moment there and the playheads line up. The roll still centres its own pitches.
             var window = Get("window").Split(':');
-            if (window.Length == 2) {
-                left = Number(window[0]);
-                right = Number(window[1]);
+            if (sharedWindow.HasValue || window.Length == 2) {
+                (left, right) = sharedWindow ?? (Number(window[0]), Number(window[1]));
                 centre = Get("scroll") == "phrases" ? Centre(track, left, right) : Centre(track, seconds - 1, seconds + 4);
             } else if (Get("scroll") == "phrases") {
                 var lines = Get("lines");
@@ -309,14 +322,26 @@ namespace OpenUtau.App.Embedding {
                 right = left + span;
                 centre = Centre(track, seconds - 1, seconds + 4);
             }
+            this.window = (left, right);
             double l = axis.MsPosToNonExactTickPos(left * 1000), r = axis.MsPosToNonExactTickPos(right * 1000);
             var shownPart = spans.FirstOrDefault(p => p.First <= tick && tick < p.End)
                 ?? spans.FirstOrDefault(p => p.First > tick && p.First < r)
                 ?? spans.LastOrDefault(p => p.First <= tick) ?? spans.First();
             EmbeddedHost.ShowPartIn(roll, project.TryGetVoicePart(shownPart.Part, out var showing) ? showing : null, tick, false);
             if (vm.CurrentPartDoc is not { } open) { vm.EndHostFrame(); return; }
-            if (Get("pitch") == "1" && centre.HasValue)
-                vm.TrackOffset = vm.TrackCount - 0.5 - centre.Value - N("middle", 0.5) * vm.ViewportTracks;
+            if (Get("pitch") == "1" && centre.HasValue) {
+                double middle = N("middle", 0.5);
+                if (lower != null || sharedWindow.HasValue) {
+                    // A read-only roll with toolbars can be shorter than the editing zoom allows.
+                    // NotesCanvas leaves two points between notes. Keep at least one for the note.
+                    const double minimumRow = 3, bendRoom = 5;
+                    double inset = Math.Min(0.5, minimumRow * bendRoom / vm.Bounds.Height);
+                    middle = Math.Clamp(middle, inset, 1 - inset);
+                    double room = vm.Bounds.Height * Math.Min(middle, 1 - middle);
+                    vm.TrackHeight = Math.Clamp(room / bendRoom, minimumRow, trackHeight);
+                }
+                vm.TrackOffset = vm.TrackCount - 0.5 - centre.Value - middle * vm.ViewportTracks;
+            }
             vm.SetHostViewport(pixels / Math.Max(1, r - l), l - open.Position);
             vm.EndHostFrame();
             playheadHighlight?.SetCurrentValue(Control.IsVisibleProperty, false);
@@ -365,7 +390,7 @@ namespace OpenUtau.App.Embedding {
             restoreChrome.Clear();
             var vm = roll.ViewModel.NotesViewModel;
             if (part is Guid id && vm.PartId != id && DocManager.Inst.ProjectDoc.TryGetVoicePart(id, out var shown)) {
-                DocManager.Inst.ExecuteCmd(new LoadPartNotification(id, shown.Position));
+                vm.OnNext(new LoadPartNotification(id, shown.Position), false);
                 roll.AttachExpressions();
             }
             vm.ShowFinalPitch = showFinalPitch;

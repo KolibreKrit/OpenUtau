@@ -175,6 +175,35 @@ namespace OpenUtau.UiTest {
             return part;
         }
 
+        static PianoRoll CreatePianoRoll() {
+            // As in OpenUtau, the view model is built off the UI thread.
+            var vm = System.Threading.Tasks.Task.Run(() => new PianoRollViewModel()).Result;
+            var pianoRoll = new PianoRoll(vm);
+            pianoRoll.InitializePianoRollWindowAsync();
+            pianoRoll.ViewModel.PlaybackViewModel = new PlaybackViewModel();
+            return pianoRoll;
+        }
+
+        static void ClosePianoRoll(Window window, PianoRoll pianoRoll) {
+            var vm = pianoRoll.ViewModel;
+            foreach (var visual in pianoRoll.GetVisualDescendants()) {
+                if (visual is ICmdSubscriber subscriber) {
+                    DocManager.Inst.RemoveSubscriber(subscriber);
+                }
+                if (visual is Control control && control.DataContext is ICmdSubscriber dcSubscriber) {
+                    DocManager.Inst.RemoveSubscriber(dcSubscriber);
+                }
+            }
+            window.Close();
+            DocManager.Inst.RemoveSubscriber(pianoRoll);
+            DocManager.Inst.RemoveSubscriber(vm);
+            DocManager.Inst.RemoveSubscriber(vm.NotesViewModel);
+            DocManager.Inst.RemoveSubscriber(vm.CurveViewModel);
+            if (vm.PlaybackViewModel != null) {
+                DocManager.Inst.RemoveSubscriber(vm.PlaybackViewModel);
+            }
+        }
+
         // Loads the project, opens a part and shows the piano roll at about the size SVCoverEditor gives it.
         // beforeShow runs while the piano roll has no size yet, as when a call queued before OpenUtau was ready runs.
         // Afterwards the project is replaced by an empty one with no changes, as other tests expect.
@@ -183,11 +212,7 @@ namespace OpenUtau.UiTest {
             InitEmbedded();
             using var singers = InstallSingers(project);
             OpenProject(project);
-            // As in OpenUtau, the view model is built off the UI thread.
-            var vm = System.Threading.Tasks.Task.Run(() => new PianoRollViewModel()).Result;
-            var pianoRoll = new PianoRoll(vm);
-            pianoRoll.InitializePianoRollWindowAsync();
-            pianoRoll.ViewModel.PlaybackViewModel = new PlaybackViewModel();
+            var pianoRoll = CreatePianoRoll();
             var window = new Window { Width = 1200, Height = 700, Content = pianoRoll };
             try {
                 DocManager.Inst.ExecuteCmd(new LoadPartNotification(part.Id, part.position));
@@ -199,26 +224,74 @@ namespace OpenUtau.UiTest {
                 // Phonemes arriving after the project is replaced would belong to no project.
                 WaitForPhonemes();
             } finally {
-                foreach (var visual in pianoRoll.GetVisualDescendants()) {
-                    if (visual is ICmdSubscriber subscriber) {
-                        DocManager.Inst.RemoveSubscriber(subscriber);
-                    }
-                    if (visual is Control control && control.DataContext is ICmdSubscriber dcSubscriber) {
-                        DocManager.Inst.RemoveSubscriber(dcSubscriber);
-                    }
-                }
-                window.Close();
-                DocManager.Inst.RemoveSubscriber(pianoRoll);
-                DocManager.Inst.RemoveSubscriber(vm);
-                DocManager.Inst.RemoveSubscriber(vm.NotesViewModel);
-                DocManager.Inst.RemoveSubscriber(vm.CurveViewModel);
-                if (vm.PlaybackViewModel != null) {
-                    DocManager.Inst.RemoveSubscriber(vm.PlaybackViewModel);
-                }
+                ClosePianoRoll(window, pianoRoll);
                 OpenProject(Core.Format.Ustx.Create());
                 HeadlessUi.Flush();
             }
         });
+
+        [Fact]
+        public void TwoShowcaseRollsKeepIndependentParts() {
+            var project = Project(out var first, out var later);
+            WithPianoRoll(project, first, top => {
+                var bottom = CreatePianoRoll();
+                var window = new Window { Width = 1200, Height = 190, Content = bottom };
+                window.Show();
+                HeadlessUi.Flush();
+                var a = new EmbeddedShowcase(top);
+                var b = new EmbeddedShowcase(bottom);
+                var upper = top.ViewModel.NotesViewModel;
+                var lower = bottom.ViewModel.NotesViewModel;
+                var name = Current.Tracks[0].TrackName;
+                DocManager.Inst.StartUndoGroup("test");
+                DocManager.Inst.ExecuteCmd(new RenameTrackCommand(Current.Tracks[0].Id, "Before preview"));
+                DocManager.Inst.EndUndoGroup();
+                upper.TrackHeight = 18;
+                upper.TrackOffset = 50;
+                upper.TickWidth = 0.5;
+                upper.TickOffset = 60;
+                HeadlessUi.Flush();
+                var zoom = upper.TickWidth;
+                var left = upper.TickOffset;
+                try {
+                    for (int run = 0; run < 2; run++) {
+                        var middle = run == 0 ? "0.38" : "0.142";
+                        var plan = $"steer=1\tpitch=1\tmiddle={middle}\tscroll=smooth\tbar=2\tswitches=0:";
+                        a.Begin(run == 0);
+                        b.Begin(run == 0);
+                        HeadlessUi.Flush();
+                        a.Update(plan + "1", 2);
+                        b.Update(plan + "2", 2, (0, 8));
+                        HeadlessUi.Flush();
+                        // Notes span C4 to E4. Leave room for a 2.5-semitone bend above E4.
+                        var high = lower.PointToToneDouble(new Avalonia.Point());
+                        Assert.True(high >= 66.5, $"The top of the roll cuts the bend at {high}");
+                        Assert.Equal(first.Id, upper.PartId);
+                        Assert.Equal(1, lower.CurrentPartDoc!.TrackNo);
+                        a.Update(plan + "1", Current.TimeAxis.TickPosToMsPos(later.position) / 1000.0);
+                        HeadlessUi.Flush();
+                        Assert.Equal(later.Id, upper.PartId);
+                        Assert.Equal(1, lower.CurrentPartDoc!.TrackNo);
+                        if (run == 1) Assert.Throws<FormatException>(() => b.Update(plan + "invalid", 2));
+                        b.End();
+                        a.End();
+                        HeadlessUi.Flush();
+                        Assert.Equal(first.Id, upper.PartId);
+                        Assert.Equal(zoom, upper.TickWidth, 6);
+                        Assert.Equal(left, upper.TickOffset, 6);
+                        Assert.Equal(18, upper.TrackHeight);
+                        Assert.Equal(50, upper.TrackOffset);
+                    }
+                    Assert.Equal("Before preview", Current.Tracks[0].TrackName);
+                    DocManager.Inst.Undo();
+                    Assert.Equal(name, Current.Tracks[0].TrackName);
+                } finally {
+                    b.End();
+                    a.End();
+                    ClosePianoRoll(window, bottom);
+                }
+            });
+        }
 
         [Fact]
         public void ShowcaseFollowsTheFinalPitchOfTheVisiblePart() {
