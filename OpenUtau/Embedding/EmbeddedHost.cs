@@ -1028,14 +1028,14 @@ namespace OpenUtau.App.Embedding {
             if (duet == null) {
                 duetRoll ??= CreateRoll(new PianoRollViewModel());
                 duetRoll.IsHitTestVisible = false;
-                if (trackBar != null) trackBar.IsVisible = false;
                 DockPanel.SetDock(pianoRoll, Dock.Top);
                 editor.Children.Add(duetRoll);
                 editor.UpdateLayout();
                 duet = new EmbeddedShowcase(duetRoll);
                 duet.Begin(hideStageChrome);
             }
-            pianoRoll.Height = height;
+            double barHeight = trackBar is { IsVisible: true } ? trackBar.Bounds.Height : 0;
+            pianoRoll.Height = Math.Max(0, height - barHeight);
             duetRoll!.Margin = new Thickness(0, offset - height, 0, 0);
         });
 
