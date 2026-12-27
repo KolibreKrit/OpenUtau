@@ -1030,6 +1030,7 @@ namespace OpenUtau.App.Embedding {
                 if (trackBar != null) trackBar.IsVisible = false;
                 DockPanel.SetDock(pianoRoll, Dock.Top);
                 editor.Children.Add(duetRoll);
+                editor.UpdateLayout();
                 duet = new EmbeddedShowcase(duetRoll);
                 duet.Begin(hideStageChrome);
             }

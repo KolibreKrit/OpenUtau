@@ -255,7 +255,7 @@ namespace OpenUtau.App.Embedding {
             var f = Fields(plan);
             string Get(string key, string fallback = "") => f.GetValueOrDefault(key, fallback);
             double N(string key, double fallback) => Get(key) is var v && v.Length > 0 ? Number(v) : fallback;
-            if (Get("steer") != "1") return;
+            if (Get("steer") != "1" && roll.ViewModel.NotesViewModel.CurrentPartDoc != null) return;
             trace = Get("trace") == "1";
             roll.ViewModel.NotesViewModel.ShowFinalPitch = trace || showFinalPitch;
             inputHostSeconds = seconds;
