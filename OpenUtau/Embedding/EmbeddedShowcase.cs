@@ -327,8 +327,15 @@ namespace OpenUtau.App.Embedding {
                 ?? spans.LastOrDefault(p => p.First <= tick) ?? spans.First();
             EmbeddedHost.ShowPartIn(roll, project.TryGetVoicePart(shownPart.Part, out var showing) ? showing : null, tick, false);
             if (vm.CurrentPartDoc is not { } open) { vm.EndHostFrame(); return; }
-            if (Get("pitch") == "1" && centre.HasValue)
-                vm.TrackOffset = vm.TrackCount - 0.5 - centre.Value - N("middle", 0.5) * vm.ViewportTracks;
+            if (Get("pitch") == "1" && centre.HasValue) {
+                double middle = N("middle", 0.5);
+                if (lower != null || sharedWindow.HasValue) {
+                    const double bendRoom = 5;
+                    double room = vm.Bounds.Height * Math.Min(middle, 1 - middle);
+                    vm.TrackHeight = Math.Max(vm.TrackHeightMin, Math.Min(trackHeight, room / bendRoom));
+                }
+                vm.TrackOffset = vm.TrackCount - 0.5 - centre.Value - middle * vm.ViewportTracks;
+            }
             vm.SetHostViewport(pixels / Math.Max(1, r - l), l - open.Position);
             vm.EndHostFrame();
             playheadHighlight?.SetCurrentValue(Control.IsVisibleProperty, false);
