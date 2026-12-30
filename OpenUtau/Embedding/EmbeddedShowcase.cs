@@ -27,8 +27,12 @@ namespace OpenUtau.App.Embedding {
         double drawnPlayheadX;
         Guid? part;
         double tickWidth, tickOffset, trackHeight, trackOffset;
-        bool active, showTips, showPhoneme, showWaveform, playheadWasVisible, highlightWasVisible, updating;
+        bool active, showTips, showPhoneme, showWaveform, playheadWasVisible, highlightWasVisible, markerWasVisible, updating;
         Control? playheadLine, playheadHighlight;
+        Avalonia.Controls.Shapes.Path? playheadMarker;
+        // The host's overlay is another window, which reaches the screen a frame before or after this one. While the
+        // view glides, a frame moves the playhead far enough to leave the overlay's light, so the host can draw both.
+        bool hostDrawsPlayhead;
         double hostSeconds;
         bool held;
         string scrolling = "";
@@ -131,8 +135,10 @@ namespace OpenUtau.App.Embedding {
             if (!active) return;
             var vm = roll.ViewModel.NotesViewModel;
             drawnPlayheadX = vm.PlayPosX;
-            context.DrawLine(new Pen(ThemeManager.AccentBrush2, 1), new Point(drawnPlayheadX, 0),
-                new Point(drawnPlayheadX, vm.Bounds.Height));
+            if (!hostDrawsPlayhead) {
+                context.DrawLine(new Pen(ThemeManager.AccentBrush2, 1), new Point(drawnPlayheadX, 0),
+                    new Point(drawnPlayheadX, vm.Bounds.Height));
+            }
             if (frameOrigin == null) return;
             var snapshot = new Drawing(Snapshot(frameOrigin), pitchState.Revision);
             var batch = ElementComposition.GetElementVisual(canvas)!.Compositor.RequestCompositionBatchCommitAsync();
@@ -165,6 +171,9 @@ namespace OpenUtau.App.Embedding {
             playheadHighlight = roll.FindControl<Control>("PlayPosHighlight");
             highlightWasVisible = playheadHighlight?.IsVisible ?? false;
             playheadHighlight?.SetCurrentValue(Control.IsVisibleProperty, false);
+            playheadMarker = roll.FindControl<Avalonia.Controls.Shapes.Path>("PlayPos");
+            markerWasVisible = playheadMarker?.IsVisible ?? false;
+            hostDrawsPlayhead = false;
             vm.PropertyChanged += ViewChanged;
             frame = null;
             showPhoneme = vm.ShowPhoneme;
@@ -257,6 +266,8 @@ namespace OpenUtau.App.Embedding {
             var f = Fields(plan);
             string Get(string key, string fallback = "") => f.GetValueOrDefault(key, fallback);
             double N(string key, double fallback) => Get(key) is var v && v.Length > 0 ? Number(v) : fallback;
+            hostDrawsPlayhead = Get("playhead") == "host";
+            playheadMarker?.SetCurrentValue(Control.IsVisibleProperty, markerWasVisible && !hostDrawsPlayhead);
             if (Get("steer") != "1" && roll.ViewModel.NotesViewModel.CurrentPartDoc != null) return;
             trace = Get("trace") == "1";
             roll.ViewModel.NotesViewModel.ShowFinalPitch = trace || showFinalPitch;
@@ -347,6 +358,20 @@ namespace OpenUtau.App.Embedding {
             playheadHighlight?.SetCurrentValue(Control.IsVisibleProperty, false);
         }
 
+        static string Argb(IBrush? brush) {
+            if (brush is not ISolidColorBrush solid) return "00000000";
+            var colour = solid.Color;
+            return new Color((byte)Math.Round(colour.A * solid.Opacity), colour.R, colour.G, colour.B).ToUInt32().ToString("x8");
+        }
+
+        // What the host needs to draw the playhead this roll leaves out: colours as AARRGGBB, and the top of the ruler's
+        // marker in editor points.
+        object? HostPlayhead(Control origin) => hostDrawsPlayhead ? new {
+            line = Argb(ThemeManager.AccentBrush2),
+            marker = Argb(playheadMarker?.Fill),
+            markerTop = (playheadMarker?.GetVisualParent()?.TranslatePoint(new Point(), origin) ?? new Point()).Y,
+        } : null;
+
         public string Snapshot(Control origin) {
             var vm = roll.ViewModel.NotesViewModel;
             var canvas = roll.GetVisualDescendants().OfType<NotesCanvas>().First();
@@ -370,7 +395,8 @@ namespace OpenUtau.App.Embedding {
                 modelPlayheadX = vm.PlayPosX,
                 expectedX = (axis.MsPosToNonExactTickPos(hostSeconds * 1000) - offset) * vm.TickWidth,
                 highlightVisible = playheadHighlight?.IsVisible ?? false,
-                lineVisible = active,
+                lineVisible = active && !hostDrawsPlayhead,
+                hostPlayhead = HostPlayhead(origin),
                 externalViewWrites,
                 held, scrolling,
                 sequence = ++sequence,
@@ -384,6 +410,8 @@ namespace OpenUtau.App.Embedding {
             canvas.InvalidateVisual();
             roll.ViewModel.NotesViewModel.PropertyChanged -= ViewChanged;
             roll.ViewModel.NotesViewModel.SetHostPlayPos(null);
+            hostDrawsPlayhead = false;
+            playheadMarker?.SetCurrentValue(Control.IsVisibleProperty, markerWasVisible);
             playheadLine?.SetCurrentValue(Control.IsVisibleProperty, playheadWasVisible);
             playheadHighlight?.SetCurrentValue(Control.IsVisibleProperty, highlightWasVisible);
             foreach (var restore in restoreChrome) restore();
