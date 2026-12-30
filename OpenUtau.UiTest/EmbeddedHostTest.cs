@@ -342,6 +342,47 @@ namespace OpenUtau.UiTest {
         }
 
         [Fact]
+        public void ShowcaseLeavesThePlayheadToAHostThatDrawsIt() {
+            var project = Project(out var first, out _);
+            WithPianoRoll(project, first, roll => {
+                var marker = roll.FindControl<Avalonia.Controls.Shapes.Path>("PlayPos")!;
+                var canvas = roll.GetVisualDescendants().OfType<Control>().First(c => c.GetType().Name == "NotesCanvas");
+                int Lines() {
+                    HeadlessUi.Flush();
+                    var drawing = new DrawingGroup();
+                    using (var context = drawing.Open()) canvas.Render(context);
+                    return drawing.Children.OfType<GeometryDrawing>().Select(d => d.Geometry!.Bounds)
+                        .Count(b => b.Width < 0.01 && b.Height > canvas.Bounds.Height * 0.9);
+                }
+                const string plan = "steer=1\tscroll=smooth\tbar=2\tswitches=0:1";
+                var stage = new EmbeddedShowcase(roll);
+                stage.Begin(false);
+                stage.Update(plan + "\tplayhead=host", 1);
+                Assert.Equal(0, Lines());
+                Assert.False(marker.IsVisible);
+                var frame = JsonDocument.Parse(stage.Snapshot(roll)).RootElement;
+                Assert.False(frame.GetProperty("lineVisible").GetBoolean());
+                var drawn = frame.GetProperty("hostPlayhead");
+                Assert.Equal(Drawn("AccentBrush2").ToUInt32().ToString("x8"), drawn.GetProperty("line").GetString());
+                var fill = (ISolidColorBrush)marker.Fill!;
+                Assert.Equal(new Color((byte)Math.Round(fill.Color.A * fill.Opacity), fill.Color.R, fill.Color.G, fill.Color.B).ToUInt32().ToString("x8"),
+                    drawn.GetProperty("marker").GetString());
+                Assert.Equal(24, frame.GetProperty("yHigh").GetDouble() - drawn.GetProperty("markerTop").GetDouble(), 3);
+
+                stage.Update(plan, 1);
+                Assert.Equal(1, Lines());
+                Assert.True(marker.IsVisible);
+                frame = JsonDocument.Parse(stage.Snapshot(roll)).RootElement;
+                Assert.True(frame.GetProperty("lineVisible").GetBoolean());
+                Assert.Equal(JsonValueKind.Null, frame.GetProperty("hostPlayhead").ValueKind);
+
+                stage.Update(plan + "\tplayhead=host", 1);
+                stage.End();
+                Assert.True(marker.IsVisible);
+            });
+        }
+
+        [Fact]
         public void ShowcaseCoalescesHostUpdatesUntilTheRenderFrame() {
             var project = Project(out var first, out _);
             WithPianoRoll(project, first, roll => {

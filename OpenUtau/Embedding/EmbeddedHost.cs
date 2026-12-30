@@ -1013,7 +1013,8 @@ namespace OpenUtau.App.Embedding {
         });
 
         /// <summary>Accepts one UTF-8 plan with tab-separated fields. A duet sends three LF-separated lines:
-        /// the upper plan, the lower plan, then upper height:lower top in editor points.</summary>
+        /// the upper plan, the lower plan, then upper height:lower top in editor points. With playhead=host, the roll leaves
+        /// out its playhead, and its frames give hostPlayhead: the colours and marker top the host draws it with.</summary>
         [UnmanagedCallersOnly]
         public static int UpdateShowcase(IntPtr plan) => Guard("update showcase", () => {
             var plans = (Utf8(plan) ?? "").Split('\n');
